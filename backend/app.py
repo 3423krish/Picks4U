@@ -1,12 +1,14 @@
-import math
+﻿import math
 import logging
 import os
+import re
+import sqlite3
 
 import numpy as np
 import pandas as pd
 from flask import Flask, current_app, jsonify, request
 
-from .model_loader import load_recommender
+from .model_loader import load_recommender, resolve_db_path
 from .recommender import LANGUAGE_MODES, PRESETS
 from .suggestions import (
     RateLimiter,
@@ -69,6 +71,58 @@ def _movie_details(movie, artwork=None):
     }
 
 
+def _resolve_artworks_fast(movie_rows, tmdb_service):
+    """Use stored poster_path immediately; only query TMDB API for rows missing a poster."""
+    artworks = [{} for _ in movie_rows]
+    missing_indices = []
+    missing_queries = []
+
+    for idx, movie in enumerate(movie_rows):
+        if movie is None:
+            continue
+        stored_poster = _json_value(movie.get("poster_path"))
+        if stored_poster and tmdb_image_url(stored_poster, "w500"):
+            artworks[idx] = {
+                "poster_path": stored_poster,
+                "poster_url": tmdb_image_url(stored_poster, "w500"),
+            }
+        else:
+            missing_indices.append(idx)
+            missing_queries.append({
+                "tmdb_id": movie.get("tmdb_id"),
+                "imdb_id": movie.get("imdb_id"),
+            })
+
+    if missing_queries and tmdb_service is not None:
+        fetched = tmdb_service.get_movie_artworks(missing_queries)
+        for idx, art in zip(missing_indices, fetched):
+            artworks[idx] = art or {}
+
+    return artworks
+
+
+def _fts5_search_uids(db_path, query, limit):
+    """Query SQLite FTS5 for matching uids ordered by exact match and votes."""
+    tokens = [tok for tok in re.findall(r"\w+", query) if tok]
+    if not tokens:
+        return None
+    fts_expr = " ".join(f'"{tok}"*' for tok in tokens)
+    sql = """
+        SELECT m.uid
+        FROM movies_fts f
+        JOIN movies m ON m.uid = f.rowid
+        WHERE movies_fts MATCH ?
+        ORDER BY (LOWER(m.title) = LOWER(?)) DESC, m.votes DESC
+        LIMIT ?
+    """
+    try:
+        with sqlite3.connect(str(db_path)) as conn:
+            rows = conn.execute(sql, (fts_expr, query, limit)).fetchall()
+        return [int(r[0]) for r in rows]
+    except sqlite3.Error:
+        return None
+
+
 def _error(message, status):
     return jsonify({"error": message}), status
 
@@ -82,6 +136,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None):
     )
     app.config["TMDB_SERVICE"] = tmdb_service if tmdb_service is not None else TMDBService()
     app.config["SUGGESTIONS_LOG"] = suggestions_log
+    app.config["MOVIE_DB_PATH"] = resolve_db_path() if recommender is None else None
     suggestion_limiter = RateLimiter(
         limit=_rate_limit_from_env("RATE_LIMIT_SUGGESTIONS_PER_HOUR", 5),
         window=3600,
@@ -141,23 +196,30 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None):
             return _error("Query parameter 'limit' must be between 1 and 50.", 400)
 
         catalogue = current_app.config["MOVIE_RECOMMENDER"].m
-        matching = catalogue.loc[
-            catalogue["title"].fillna("").str.contains(query, case=False, regex=False)
-        ].copy()
-        matching["_exact_title"] = (
-            matching["title"].fillna("").str.casefold() == query.casefold()
-        )
-        matching = matching.sort_values(
-            ["_exact_title", "votes"],
-            ascending=[False, False],
-            na_position="last",
-        ).head(limit)
+        db_path = current_app.config.get("MOVIE_DB_PATH")
+        movie_rows = None
 
-        movie_rows = [movie for _, movie in matching.iterrows()]
-        artwork = current_app.config["TMDB_SERVICE"].get_movie_artworks([
-            {"tmdb_id": movie.get("tmdb_id"), "imdb_id": movie.get("imdb_id")}
-            for movie in movie_rows
-        ])
+        if db_path is not None and db_path.is_file():
+            uids = _fts5_search_uids(db_path, query, limit)
+            if uids:
+                valid_uids = [u for u in uids if 0 <= u < len(catalogue)]
+                movie_rows = [catalogue.iloc[u] for u in valid_uids]
+
+        if movie_rows is None:
+            matching = catalogue.loc[
+                catalogue["title"].fillna("").str.contains(query, case=False, regex=False)
+            ].copy()
+            matching["_exact_title"] = (
+                matching["title"].fillna("").str.casefold() == query.casefold()
+            )
+            matching = matching.sort_values(
+                ["_exact_title", "votes"],
+                ascending=[False, False],
+                na_position="last",
+            ).head(limit)
+            movie_rows = [movie for _, movie in matching.iterrows()]
+
+        artwork = _resolve_artworks_fast(movie_rows, current_app.config["TMDB_SERVICE"])
 
         results = []
         for movie, movie_artwork in zip(movie_rows, artwork):
@@ -179,10 +241,19 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None):
         if index is None:
             return _error(f"Movie '{movie_id}' was not found.", 404)
         movie = engine.m.iloc[index]
-        artwork = current_app.config["TMDB_SERVICE"].get_movie_artwork(
-            movie.get("tmdb_id"),
-            movie.get("imdb_id"),
-        )
+        stored_poster = _json_value(movie.get("poster_path"))
+        if stored_poster and tmdb_image_url(stored_poster, "w500"):
+            artwork = {
+                "poster_path": stored_poster,
+                "poster_url": tmdb_image_url(stored_poster, "w500"),
+                "backdrop_path": stored_poster,
+                "backdrop_url": tmdb_image_url(stored_poster, "w1280"),
+            }
+        else:
+            artwork = current_app.config["TMDB_SERVICE"].get_movie_artwork(
+                movie.get("tmdb_id"),
+                movie.get("imdb_id"),
+            )
         return jsonify(_movie_details(movie, artwork))
 
     @app.route("/api/recommend", methods=["POST"])
@@ -292,11 +363,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None):
         for result in results:
             index = engine.id_to_index.get(result.get("Movie_ID"))
             movie_rows.append(engine.m.iloc[index] if index is not None else None)
-        artwork = current_app.config["TMDB_SERVICE"].get_movie_artworks([
-            {"tmdb_id": movie.get("tmdb_id"), "imdb_id": movie.get("imdb_id")}
-            if movie is not None else {}
-            for movie in movie_rows
-        ])
+        artwork = _resolve_artworks_fast(movie_rows, current_app.config["TMDB_SERVICE"])
         for result, movie, movie_artwork in zip(results, movie_rows, artwork):
             existing_path = _json_value(movie.get("poster_path")) if movie is not None else None
             result["poster_url"] = (

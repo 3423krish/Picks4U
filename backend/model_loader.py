@@ -1,9 +1,11 @@
-import os
+﻿import os
+import sqlite3
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import pandas as pd
 from dotenv import load_dotenv
+from scipy import sparse
 
 from .recommender import (
     MovieRecommender,
@@ -15,6 +17,8 @@ from .recommender import (
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_ROOT / "movie_project" / "data"
 DEFAULT_CATALOGUE_PATH = DATA_DIR / "final" / "movies_model_ready.csv"
+DEFAULT_DB_PATH = DATA_DIR / "final" / "picks4u.db"
+DEFAULT_ARTIFACTS_DIR = DATA_DIR / "final" / "artifacts"
 DEFAULT_ADDED_PATH = DATA_DIR / "user_added" / "movies_added.csv"
 
 load_dotenv(PROJECT_ROOT / ".env")
@@ -26,6 +30,8 @@ KEEP_COLUMNS = [
     "cast_top10", "cast_recommender", "languages_available", "primary_language",
     "rating", "votes", "poster_path", "recsys_query_ok", "recsys_candidate_default",
 ]
+
+MATRIX_BLOCKS = ["genres", "keywords", "text", "cast", "director", "title"]
 
 
 def _normalise_tmdb_id(value):
@@ -43,6 +49,13 @@ def _normalise_tmdb_id(value):
 def _project_path(value):
     path = Path(value).expanduser()
     return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+def resolve_db_path():
+    env_db = os.getenv("MOVIE_DB_PATH", "").strip()
+    if env_db:
+        return _project_path(env_db)
+    return DEFAULT_DB_PATH
 
 
 def resolve_catalogue_path(catalogue_path=None):
@@ -146,8 +159,33 @@ def load_catalogue_frame(catalogue_path=None, added_path=None):
     return movies
 
 
+def _load_from_sqlite_and_artifacts(db_path: Path, artifacts_dir: Path):
+    with sqlite3.connect(str(db_path)) as conn:
+        df = pd.read_sql_query("SELECT * FROM movies ORDER BY uid ASC", conn)
+
+    # Map SQLite columns back to prepare_catalogue expected raw columns
+    df["directors_recommender"] = df["directors"]
+    df["cast_recommender"] = df["cast_top10"]
+    df["recsys_query_ok"] = df["query_ok"].astype(bool)
+    df["recsys_candidate_default"] = df["eligible"].astype(bool)
+
+    movies = prepare_catalogue(df)
+    matrices = {
+        block: sparse.load_npz(artifacts_dir / f"X_{block}.npz")
+        for block in MATRIX_BLOCKS
+    }
+    return MovieRecommender(movies, matrices, {})
+
+
 def load_recommender(catalogue_path=None, added_path=None):
     """Build one recommender instance; call once during backend startup."""
+    if catalogue_path is None and added_path is None and not os.getenv("MOVIE_DATA_PATH", "").strip():
+        db_path = resolve_db_path()
+        artifacts_dir = DEFAULT_ARTIFACTS_DIR
+        all_npz_exist = all((artifacts_dir / f"X_{b}.npz").is_file() for b in MATRIX_BLOCKS)
+        if db_path.is_file() and all_npz_exist:
+            return _load_from_sqlite_and_artifacts(db_path, artifacts_dir)
+
     movies_raw = load_catalogue_frame(catalogue_path, added_path)
     movies = prepare_catalogue(movies_raw)
     vectorizers, matrices = build_feature_matrices(movies)

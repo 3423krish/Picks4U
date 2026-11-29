@@ -1,4 +1,4 @@
-.env
+﻿.env
 .env.*
 !backend/.env.example
 .venv/
@@ -29,6 +29,7 @@ pnpm-debug.log*
 *.temp
 *.swp
 *.swo
+tmdb_*.txt
 
 # Private keys and local credentials
 *.pem
@@ -51,6 +52,9 @@ movie_project/data/user_added/
 # Suggestion records can contain contact details.
 suggestions*.jsonl
 
-# Keep only the verified compact catalogue in the final data directory.
+# Keep only the verified database, precomputed artifacts, and compact catalogue in final.
 /movie_project/data/final/*
 !/movie_project/data/final/movies_model_ready.csv.gz
+!/movie_project/data/final/picks4u.db
+!/movie_project/data/final/artifacts/
+!/movie_project/data/final/artifacts/*.npz
