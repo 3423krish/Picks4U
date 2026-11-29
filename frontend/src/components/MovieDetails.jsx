@@ -1,5 +1,6 @@
 import MovieArtwork from './MovieArtwork.jsx'
 import { imageUrl } from './movieImages.js'
+import MovieStatusActions from './MovieStatusActions.jsx'
 
 function hasValue(value) {
   if (Array.isArray(value)) return value.some((item) => hasValue(item))
@@ -8,7 +9,7 @@ function hasValue(value) {
 }
 
 function MovieDetails({ movie }) {
-  const backdrop = imageUrl(movie.backdrop_url)
+  const backdrop = imageUrl(movie.backdrop_url, 'w1280')
   const meta = [
     hasValue(movie.year) && { label: 'Year', value: movie.year },
     hasValue(movie.release_date) && { label: 'Release date', value: movie.release_date },
@@ -36,6 +37,7 @@ function MovieDetails({ movie }) {
         <div className="details-copy">
           <span className="eyebrow">MOVIE PROFILE</span>
           <h2>{movie.title}</h2>
+          <MovieStatusActions movie={movie} />
           {hasValue(movie.original_title) && movie.original_title !== movie.title && (
             <p className="details-original">{movie.original_title}</p>
           )}

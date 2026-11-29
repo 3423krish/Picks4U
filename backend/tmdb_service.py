@@ -18,7 +18,8 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(PROJECT_ROOT / ".env")
 
-TMDB_API_BASE = "https://api.themoviedb.org/3"
+# TMDB_API_BASE = "https://api.themoviedb.org/3"
+TMDB_API_BASE = "https://api.tmdb.org/3"
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"
 IMAGE_SIZES = {"poster": "w500", "backdrop": "w1280"}
 IMAGE_PATH_PATTERN = re.compile(r"^/[A-Za-z0-9/_-]+\.(?:jpg|jpeg|png|webp)$", re.IGNORECASE)
@@ -74,7 +75,7 @@ class TMDBService:
     RETRY_DELAYS_SECONDS = (0.1, 0.3)
     RETRYABLE_HTTP_STATUSES = {408, 425, 500, 502, 503, 504}
 
-    def __init__(self, token=None, timeout=3.0):
+    def __init__(self, token=None, timeout=8.0):
         configured_token = os.getenv("TMDB_READ_ACCESS_TOKEN", "") if token is None else token
         self._token = configured_token.strip() if isinstance(configured_token, str) else ""
         self._timeout = timeout

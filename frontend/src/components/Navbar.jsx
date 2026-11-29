@@ -18,14 +18,21 @@ function Navbar({
   suggestions,
   searchStatus,
   onSelectMovie,
+  onSearchSubmit,
   onSuggest,
+  user,
+  onSignIn,
+  onSignOut,
+  onLibrary,
+  onHome,
+  displayName,
 }) {
   const [focused, setFocused] = useState(false)
   const [activeIndex, setActiveIndex] = useState(-1)
   const [dismissed, setDismissed] = useState(false)
   const wrapperRef = useRef(null)
   const queryText = query.trim()
-  const visibleSuggestions = suggestions.slice(0, 6)
+  const visibleSuggestions = suggestions.slice(0, 12)
   const expanded = focused && !dismissed && queryText.length > 0
   const listId = 'movie-search-results'
 
@@ -47,6 +54,14 @@ function Navbar({
     inputRef.current?.blur()
   }
 
+  function submitSearch() {
+    setFocused(false)
+    setDismissed(true)
+    setActiveIndex(-1)
+    onSearchSubmit(queryText)
+    inputRef.current?.blur()
+  }
+
   function handleKeyDown(event) {
     if (event.key === 'ArrowDown' && visibleSuggestions.length) {
       event.preventDefault()
@@ -54,9 +69,9 @@ function Navbar({
     } else if (event.key === 'ArrowUp' && visibleSuggestions.length) {
       event.preventDefault()
       setActiveIndex((index) => (index <= 0 ? visibleSuggestions.length - 1 : index - 1))
-    } else if (event.key === 'Enter' && activeIndex >= 0) {
+    } else if (event.key === 'Enter') {
       event.preventDefault()
-      choose(visibleSuggestions[activeIndex])
+      submitSearch()
     } else if (event.key === 'Escape' && expanded) {
       event.preventDefault()
       setDismissed(true)
@@ -73,7 +88,7 @@ function Navbar({
   return (
     <header className="site-header">
       <nav className="nav-wrap" aria-label="Main navigation">
-        <a className="brand" href="#home" aria-label="Picks4U home">
+        <a className="brand" href="#home" aria-label="Picks4U home" onClick={onHome}>
           <img className="brand-mark" src={imageAssets.logo} alt="" aria-hidden="true" />
           <span>Picks4U</span>
         </a>
@@ -83,9 +98,7 @@ function Navbar({
             role="search"
             onSubmit={(event) => {
               event.preventDefault()
-              if (activeIndex >= 0 && visibleSuggestions[activeIndex]) {
-                choose(visibleSuggestions[activeIndex])
-              }
+              submitSearch()
             }}
           >
             <SearchIcon />
@@ -110,60 +123,106 @@ function Navbar({
             />
           </form>
           {expanded && (
-            <div className="search-panel" id={listId} role="listbox" aria-label="Movie search suggestions">
-              {searchStatus === 'loading' && (
-                <p className="search-panel__message" role="status">Searching the catalogue…</p>
-              )}
-              {searchStatus === 'error' && (
-                <p className="search-panel__message search-panel__message--error" role="status">
-                  Search suggestions are temporarily unavailable.
-                </p>
-              )}
-              {searchStatus === 'success' && visibleSuggestions.map((movie, index) => {
-                const movieId = movie.movie_id ?? movie.Movie_ID
-                const title = movie.title ?? movie.Title
-                const languages = movie.languages ?? movie.Language?.split(', ') ?? []
-                const languageText = Array.isArray(languages) ? languages.join(' · ') : languages
-                return (
+            <div className="search-panel">
+              <div className="search-panel__results" id={listId} role="listbox" aria-label="Movie search suggestions">
+                {searchStatus === 'loading' && (
+                  <p className="search-panel__message" role="status">Searching the catalogue…</p>
+                )}
+                {searchStatus === 'error' && (
+                  <p className="search-panel__message search-panel__message--error" role="status">
+                    Search suggestions are temporarily unavailable.
+                  </p>
+                )}
+                {searchStatus === 'success' && visibleSuggestions.map((movie, index) => {
+                  const movieId = movie.movie_id ?? movie.Movie_ID
+                  const title = movie.title ?? movie.Title
+                  const year = movie.year || movie.Year || 'Year unknown'
+                  const languages = Array.isArray(movie.languages)
+                    ? movie.languages
+                    : String(movie.languages || movie.Language || '').split(',').map((item) => item.trim()).filter(Boolean)
+                  const language = movie.primary_language
+                    || movie.language
+                    || languages[0]
+                    || 'Language unknown'
+                  const director = Array.isArray(movie.directors)
+                    ? movie.directors.find(Boolean)
+                    : movie.director || movie.directors
+                  const genres = Array.isArray(movie.genres)
+                    ? movie.genres
+                    : String(movie.genres || movie.Genres || '').split(',').map((genre) => genre.trim()).filter(Boolean)
+                  const hint = [
+                    director && `Dir. ${director}`,
+                    genres.length > 0 && `Genres: ${genres.slice(0, 2).join(', ')}`,
+                  ].filter(Boolean).join(' · ')
+
+                  return (
+                    <button
+                      className="search-option"
+                      id={`${listId}-${index}`}
+                      key={movieId}
+                      type="button"
+                      role="option"
+                      tabIndex={-1}
+                      aria-selected={index === activeIndex}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => choose(movie)}
+                    >
+                      <span className="search-option__art"><MovieArtwork url={movie.poster_url} title={title} /></span>
+                      <span className="search-option__copy">
+                        <strong>{title}</strong>
+                        <span>{year} · {language}</span>
+                        {hint && <span className="search-option__hint">{hint}</span>}
+                      </span>
+                    </button>
+                  )
+                })}
+                {searchStatus === 'success' && visibleSuggestions.length === 0 && (
+                  <p className="search-panel__message">No matching titles in the catalogue.</p>
+                )}
+              </div>
+              <div className="search-panel__footer">
+                {searchStatus === 'success' && suggestions.length > 0 && (
                   <button
-                    className="search-option"
-                    id={`${listId}-${index}`}
-                    key={movieId}
+                    className="search-panel__view-all"
                     type="button"
-                    role="option"
-                    tabIndex={-1}
-                    aria-selected={index === activeIndex}
                     onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => choose(movie)}
+                    onClick={submitSearch}
                   >
-                    <span className="search-option__art"><MovieArtwork url={movie.poster_url} title={title} /></span>
-                    <span className="search-option__copy">
-                      <strong>{title}</strong>
-                      <span>{movie.year || movie.Year || 'Year unknown'}{languageText ? ` · ${languageText}` : ''}</span>
-                    </span>
+                    View all {suggestions.length} results for '{queryText}'
                   </button>
-                )
-              })}
-              {searchStatus === 'success' && visibleSuggestions.length === 0 && (
-                <p className="search-panel__message">No matching titles in the catalogue.</p>
-              )}
-              {searchStatus === 'success' && visibleSuggestions.length > 0 && suggestions.length > 6 && (
-                <p className="search-panel__message">More results are shown below.</p>
-              )}
-              <button
-                className="search-panel__suggest"
-                type="button"
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={suggestTypedMovie}
-              >
-                Can’t find it? Suggest this movie
-              </button>
+                )}
+                <button
+                  className="search-panel__suggest"
+                  type="button"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={suggestTypedMovie}
+                >
+                  Can’t find it? Suggest this movie
+                </button>
+              </div>
             </div>
           )}
         </div>
-        <button className="button button--outline nav-suggest" type="button" onClick={() => onSuggest('')}>
-          Suggest a movie
-        </button>
+        <div className="nav-actions">
+          <button className="button button--outline nav-suggest" type="button" onClick={() => onSuggest('')}>
+            Suggest a movie
+          </button>
+          {user ? (
+            <>
+              <button className="button button--outline nav-library" type="button" onClick={onLibrary}>
+                My Library
+              </button>
+              <span className="nav-user-name">{displayName}</span>
+              <button className="button button--outline nav-sign-in" type="button" onClick={onSignOut}>
+                Sign Out
+              </button>
+            </>
+          ) : (
+            <button className="button button--primary nav-sign-in" type="button" onClick={onSignIn}>
+              Sign In
+            </button>
+          )}
+        </div>
       </nav>
     </header>
   )

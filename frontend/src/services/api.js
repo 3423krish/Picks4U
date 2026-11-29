@@ -1,4 +1,40 @@
 const API_BASE = '/api'
+const tmdbMovieCache = new Map()
+const tmdbMovieRequests = new Map()
+const TMDB_MOVIE_CACHE_PREFIX = 'picks4u:tmdb:movie:'
+
+function readTmdbMovieCache(tmdbId) {
+  const cachedMovie = tmdbMovieCache.get(tmdbId)
+  if (cachedMovie) return cachedMovie
+  if (typeof window === 'undefined') return null
+
+  const cacheKey = `${TMDB_MOVIE_CACHE_PREFIX}${tmdbId}`
+  try {
+    const storedMovie = window.sessionStorage.getItem(cacheKey)
+    if (!storedMovie) return null
+    const movie = JSON.parse(storedMovie)
+    if (movie?.tmdb_id !== tmdbId || typeof movie.title !== 'string') {
+      window.sessionStorage.removeItem(cacheKey)
+      return null
+    }
+    tmdbMovieCache.set(tmdbId, movie)
+    return movie
+  } catch (error) {
+    console.warn('TMDB movie session cache could not be read.', error)
+    return null
+  }
+}
+
+function writeTmdbMovieCache(tmdbId, movie) {
+  tmdbMovieCache.set(tmdbId, movie)
+  if (typeof window === 'undefined') return
+
+  try {
+    window.sessionStorage.setItem(`${TMDB_MOVIE_CACHE_PREFIX}${tmdbId}`, JSON.stringify(movie))
+  } catch (error) {
+    console.warn('TMDB movie session cache could not be written.', error)
+  }
+}
 
 export class ApiError extends Error {
   constructor(message, status) {
@@ -96,11 +132,23 @@ export async function tmdbMovie(tmdbId, signal) {
   if (!Number.isInteger(id) || id <= 0) {
     throw new Error('A valid TMDB movie ID is required.')
   }
-  const payload = await request(`/tmdb/movie/${id}`, { signal })
-  if (payload.tmdb_id !== id || typeof payload.title !== 'string') {
-    throw new Error('TMDB movie details were not in the expected format.')
-  }
-  return payload
+  const cachedMovie = readTmdbMovieCache(id)
+  if (cachedMovie) return cachedMovie
+
+  const pendingRequest = tmdbMovieRequests.get(id)
+  if (pendingRequest) return pendingRequest
+
+  const requestPromise = request(`/tmdb/movie/${id}`, { signal })
+    .then((payload) => {
+      if (payload.tmdb_id !== id || typeof payload.title !== 'string') {
+        throw new Error('TMDB movie details were not in the expected format.')
+      }
+      writeTmdbMovieCache(id, payload)
+      return payload
+    })
+    .finally(() => tmdbMovieRequests.delete(id))
+  tmdbMovieRequests.set(id, requestPromise)
+  return requestPromise
 }
 
 export async function submitSuggestion(suggestion) {

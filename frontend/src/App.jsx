@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import { imageAssets } from './config/imageAssets.js'
 import './App.css'
+import AuthModal from './components/AuthModal.jsx'
 import Hero from './components/Hero.jsx'
+import MovieLibrary from './components/MovieLibrary.jsx'
 import MovieDetails from './components/MovieDetails.jsx'
 import MovieGrid from './components/MovieGrid.jsx'
 import Navbar from './components/Navbar.jsx'
 import RecommendationControls from './components/RecommendationControls.jsx'
 import SuggestionModal from './components/SuggestionModal.jsx'
+import { useUserMovies } from './context/AuthContext.jsx'
 import { getMovieDetails, getRecommendations, searchMovies } from './services/api.js'
 import { useDebounce } from './hooks/useDebounce.js'
 
@@ -25,8 +28,27 @@ function StatusMessage({ kind = 'empty', title, children, onRetry, actionLabel, 
 }
 
 function App() {
+  const {
+    authError,
+    authModalOpen,
+    clearAuthError,
+    closeAuthModal,
+    displayName,
+    isSupabaseConfigured,
+    libraryError,
+    libraryRows,
+    libraryStatus,
+    openAuthModal,
+    refreshLibrary,
+    signIn,
+    signOut,
+    signUp,
+    updateDisplayName,
+    user,
+  } = useUserMovies()
   const [query, setQuery] = useState('')
   const debouncedQuery = useDebounce(query, 350)
+  const [immediateSearchQuery, setImmediateSearchQuery] = useState('')
   const [searchResult, setSearchResult] = useState({
     query: '',
     attempt: -1,
@@ -48,6 +70,8 @@ function App() {
   const [recommendationState, setRecommendationState] = useState({ status: 'idle', error: '' })
   const [suggestionOpen, setSuggestionOpen] = useState(false)
   const [suggestionTitle, setSuggestionTitle] = useState('')
+  const [libraryOpen, setLibraryOpen] = useState(false)
+  const [searchNavigationAttempt, setSearchNavigationAttempt] = useState(0)
   const [options, setOptions] = useState({
     n: 10,
     language_mode: 'balanced',
@@ -60,12 +84,14 @@ function App() {
   const suggestionReturnFocusRef = useRef(null)
   const searchInputRef = useRef(null)
   const homeSearchInputRef = useRef(null)
+  const searchSectionRef = useRef(null)
   const detailsRef = useRef(null)
+  const libraryRef = useRef(null)
   const [selectionVersion, setSelectionVersion] = useState(0)
   const selectionVersionRef = useRef(0)
   const pendingDetailsScrollRef = useRef(0)
   const normalizedQuery = query.trim()
-  const normalizedDebouncedQuery = debouncedQuery.trim()
+  const normalizedDebouncedQuery = (immediateSearchQuery || debouncedQuery).trim()
   const isDebouncing = normalizedQuery.length > 0 && normalizedQuery !== normalizedDebouncedQuery
   const isCurrentSearch = searchResult.query === normalizedDebouncedQuery && searchResult.attempt === searchAttempt
   const searchStatus = !normalizedQuery
@@ -80,6 +106,23 @@ function App() {
       ? detailsResult.status
       : 'loading'
   const movie = isCurrentDetails ? detailsResult.movie : null
+
+  useEffect(() => {
+    if (libraryOpen) libraryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }, [libraryOpen])
+
+  useEffect(() => {
+    if (libraryOpen || !searchNavigationAttempt) return undefined
+
+    const frame = window.requestAnimationFrame(() => {
+      searchSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [libraryOpen, searchNavigationAttempt])
+
+  useEffect(() => {
+    if (!user) setLibraryOpen(false)
+  }, [user])
 
   useEffect(() => {
     if (!normalizedDebouncedQuery) return undefined
@@ -155,6 +198,7 @@ function App() {
 
   function handleSelectMovie(movieId) {
     if (!movieId) return
+    setLibraryOpen(false)
     const nextVersion = selectionVersionRef.current + 1
     selectionVersionRef.current = nextVersion
     pendingDetailsScrollRef.current = nextVersion
@@ -166,7 +210,19 @@ function App() {
 
   function handleSearchQueryChange(value) {
     pendingDetailsScrollRef.current = 0
+    setImmediateSearchQuery('')
     setQuery(value)
+  }
+
+  function handleSearchSubmit(value) {
+    const searchQuery = value.trim()
+    if (!searchQuery) return
+    pendingDetailsScrollRef.current = 0
+    setLibraryOpen(false)
+    setQuery(searchQuery)
+    setImmediateSearchQuery(searchQuery)
+    setSearchAttempt((attempt) => attempt + 1)
+    setSearchNavigationAttempt((attempt) => attempt + 1)
   }
 
   function openSuggestion(title = '') {
@@ -194,7 +250,14 @@ function App() {
   }
 
   function focusHomeSearch() {
+    setLibraryOpen(false)
     homeSearchInputRef.current?.focus()
+  }
+
+  function handleSignOut() {
+    signOut()
+      .then(() => setLibraryOpen(false))
+      .catch(() => {})
   }
 
   return (
@@ -206,12 +269,46 @@ function App() {
         suggestions={isCurrentSearch ? searchResult.movies : []}
         searchStatus={searchStatus}
         onSelectMovie={handleSelectMovie}
+        onSearchSubmit={handleSearchSubmit}
         onSuggest={openSuggestion}
+        user={user}
+        onSignIn={openAuthModal}
+        onSignOut={handleSignOut}
+        onLibrary={() => setLibraryOpen(true)}
+        onHome={() => setLibraryOpen(false)}
+        displayName={displayName}
       />
+      {authError && (
+        <div className="account-alert" role="alert">
+          <span>Account error: {authError}</span>
+          <button type="button" onClick={clearAuthError}>Dismiss</button>
+        </div>
+      )}
+      {user && libraryError && !libraryOpen && (
+        <div className="account-alert" role="alert">
+          <span>Library error: {libraryError}</span>
+          <button type="button" onClick={refreshLibrary}>Retry</button>
+        </div>
+      )}
       <main>
+        {libraryOpen ? (
+          <div ref={libraryRef}>
+            <MovieLibrary
+              rows={libraryRows}
+              status={user ? libraryStatus : 'idle'}
+              error={libraryError}
+              onRetry={refreshLibrary}
+              onSelect={handleSelectMovie}
+              onBack={() => setLibraryOpen(false)}
+              displayName={displayName}
+              updateDisplayName={updateDisplayName}
+            />
+          </div>
+        ) : (
+          <>
         <Hero onExplore={focusHomeSearch} />
 
-        <section className="content-section discover-section" id="discover">
+        <section className="content-section discover-section" id="discover" ref={searchSectionRef}>
           <div className="section-heading">
             <div>
               <span className="eyebrow">OUR NEXT FAVORITE FILM</span>
@@ -350,6 +447,8 @@ function App() {
             <div><span>03</span><strong>More variety</strong><small>Optional MMR diversification</small></div>
           </div>
         </section>
+          </>
+        )}
       </main>
       <footer className="site-footer">
         <a className="brand brand--footer" href="#home" aria-label="Picks4U home"><img className="brand-mark" src={imageAssets.logo} alt="" aria-hidden="true" /><span>Picks4U</span></a>
@@ -376,6 +475,13 @@ function App() {
           }}
         />
       )}
+      <AuthModal
+        open={authModalOpen}
+        onClose={closeAuthModal}
+        signIn={signIn}
+        signUp={signUp}
+        isSupabaseConfigured={isSupabaseConfigured}
+      />
     </div>
   )
 }
