@@ -3,8 +3,10 @@ import unittest
 from io import BytesIO
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
 
 from backend.tmdb_service import (
+    TMDB_API_BASE,
     TMDBService,
     TMDBServiceError,
     normalize_tmdb_id,
@@ -39,12 +41,66 @@ class TMDBServiceTests(unittest.TestCase):
             cached = service.get_movie_artwork("19995.0")
 
         request = fetch.call_args.args[0]
-        self.assertEqual(request.full_url, "https://api.themoviedb.org/3/movie/19995")
+        self.assertEqual(request.full_url, f"{TMDB_API_BASE}/movie/19995")
         self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
         self.assertEqual(fetch.call_count, 1)
         self.assertEqual(result["poster_url"], "https://image.tmdb.org/t/p/w500/poster.jpg")
         self.assertEqual(result["backdrop_url"], "https://image.tmdb.org/t/p/w1280/backdrop.jpg")
         self.assertEqual(cached, result)
+
+    def test_tmdb_id_is_queried_before_imdb_and_supplies_missing_backdrop(self):
+        service = TMDBService(token="test-token")
+        responses = [
+            self.response({
+                "poster_path": "/tmdb-poster.jpg",
+                "backdrop_path": None,
+            }),
+            self.response({
+                "movie_results": [{
+                    "id": 20453,
+                    "poster_path": "/imdb-poster.jpg",
+                    "backdrop_path": "/imdb-backdrop.jpg",
+                }]
+            }),
+        ]
+        with patch("backend.tmdb_service.urlopen", side_effect=responses) as fetch:
+            result = service.get_movie_artwork("20453.0", "tt1187043", "3 Idiots", 2009)
+            cached = service.get_movie_artwork("20453", "tt1187043", "3 Idiots", 2009)
+
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(
+            fetch.call_args_list[0].args[0].full_url,
+            f"{TMDB_API_BASE}/movie/20453",
+        )
+        self.assertIn("/find/tt1187043?", fetch.call_args_list[1].args[0].full_url)
+        self.assertEqual(result["poster_path"], "/tmdb-poster.jpg")
+        self.assertEqual(result["backdrop_path"], "/imdb-backdrop.jpg")
+        self.assertEqual(result["poster_url"], "https://image.tmdb.org/t/p/w500/tmdb-poster.jpg")
+        self.assertEqual(
+            result["backdrop_url"],
+            "https://image.tmdb.org/t/p/w1280/imdb-backdrop.jpg",
+        )
+        self.assertEqual(cached, result)
+
+    def test_title_and_year_can_be_used_when_both_ids_are_missing(self):
+        service = TMDBService(token="test-token")
+        with patch(
+            "backend.tmdb_service.urlopen",
+            return_value=self.response({
+                "results": [{
+                    "id": 20453,
+                    "poster_path": "/three-idiots.jpg",
+                    "backdrop_path": "/three-idiots-backdrop.jpg",
+                }]
+            }),
+        ) as fetch:
+            result = service.get_movie_artwork(None, None, "3 Idiots", 2009)
+
+        self.assertTrue(fetch.call_args.args[0].full_url.startswith(
+            f"{TMDB_API_BASE}/search/movie?"
+        ))
+        self.assertEqual(result["poster_path"], "/three-idiots.jpg")
+        self.assertEqual(result["backdrop_path"], "/three-idiots-backdrop.jpg")
 
     def test_artwork_and_movie_details_cache_for_24_hours(self):
         service = TMDBService(token="test-token")
@@ -104,21 +160,81 @@ class TMDBServiceTests(unittest.TestCase):
             "https://image.tmdb.org/t/p/w1280/three-idiots-backdrop.jpg",
         )
 
-    def test_imdb_lookup_falls_back_to_movie_details_when_find_has_no_artwork(self):
+    def test_imdb_lookup_falls_back_to_title_search_for_missing_backdrop(self):
         service = TMDBService(token="test-token")
         responses = [
-            self.response({"movie_results": [{"id": 20453, "poster_path": None}]}),
-            self.response({"poster_path": "/three-idiots.jpg", "backdrop_path": None}),
+            self.response({
+                "movie_results": [{
+                    "id": 20453,
+                    "poster_path": "/three-idiots.jpg",
+                    "backdrop_path": None,
+                }]
+            }),
+            self.response({
+                "results": [{
+                    "id": 20453,
+                    "poster_path": "/search-poster.jpg",
+                    "backdrop_path": "/three-idiots-backdrop.jpg",
+                }]
+            }),
         ]
         with patch("backend.tmdb_service.urlopen", side_effect=responses) as fetch:
-            result = service.get_movie_artwork(None, "tt1187043")
+            result = service.get_movie_artwork(None, "tt1187043", "3 Idiots", 2009)
+            cached = service.get_movie_artwork(None, "tt1187043", "3 Idiots", 2009)
 
         self.assertEqual(fetch.call_count, 2)
-        self.assertEqual(
-            fetch.call_args_list[1].args[0].full_url,
-            "https://api.themoviedb.org/3/movie/20453",
-        )
+        search_request = fetch.call_args_list[1].args[0]
+        self.assertTrue(search_request.full_url.startswith(f"{TMDB_API_BASE}/search/movie?"))
+        query = parse_qs(urlsplit(search_request.full_url).query)
+        self.assertEqual(query["query"], ["3 Idiots"])
+        self.assertEqual(query["year"], ["2009"])
+        self.assertEqual(cached, result)
         self.assertEqual(result["poster_url"], "https://image.tmdb.org/t/p/w500/three-idiots.jpg")
+        self.assertEqual(
+            result["backdrop_url"],
+            "https://image.tmdb.org/t/p/w1280/three-idiots-backdrop.jpg",
+        )
+
+    def test_imdb_lookup_uses_tv_find_results_when_movie_results_are_empty(self):
+        service = TMDBService(token="test-token")
+        responses = [
+            self.response({
+                "movie_results": [],
+                "tv_results": [{
+                    "id": 123,
+                    "poster_path": "/tv-poster.jpg",
+                    "backdrop_path": "/tv-backdrop.jpg",
+                }],
+            }),
+        ]
+        with patch("backend.tmdb_service.urlopen", side_effect=responses) as fetch:
+            result = service.get_movie_artwork(None, "tt1187043", "Example", 2024)
+
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(result["poster_path"], "/tv-poster.jpg")
+        self.assertEqual(result["backdrop_path"], "/tv-backdrop.jpg")
+
+    def test_imdb_lookup_without_a_match_falls_back_to_title_search(self):
+        service = TMDBService(token="test-token")
+        responses = [
+            self.response({"movie_results": [], "tv_results": []}),
+            self.response({
+                "results": [{
+                    "id": 20453,
+                    "poster_path": "/three-idiots.jpg",
+                    "backdrop_path": "/three-idiots-backdrop.jpg",
+                }]
+            }),
+        ]
+        with patch("backend.tmdb_service.urlopen", side_effect=responses) as fetch:
+            result = service.get_movie_artwork(None, "tt1187043", "3 Idiots", 2009)
+
+        self.assertEqual(fetch.call_count, 2)
+        self.assertTrue(fetch.call_args_list[1].args[0].full_url.startswith(
+            f"{TMDB_API_BASE}/search/movie?"
+        ))
+        self.assertEqual(result["poster_path"], "/three-idiots.jpg")
+        self.assertEqual(result["backdrop_path"], "/three-idiots-backdrop.jpg")
 
     def test_temporary_url_error_retries_and_succeeds_without_logging_token(self):
         service = TMDBService(token="do-not-log-this-token")
@@ -238,7 +354,10 @@ class TMDBServiceTests(unittest.TestCase):
 
     def test_batch_deduplicates_movie_ids(self):
         service = TMDBService(token="test-token")
-        response = self.response({"poster_path": "/poster.jpg", "backdrop_path": None})
+        response = self.response({
+            "poster_path": "/poster.jpg",
+            "backdrop_path": "/backdrop.jpg",
+        })
         movies = [
             {"tmdb_id": 19995.0, "imdb_id": "tt0499549"},
             {"tmdb_id": "19995.0", "imdb_id": "tt0499549"},

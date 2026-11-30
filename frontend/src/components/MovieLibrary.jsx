@@ -1,6 +1,67 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { getMovieDetails } from '../services/api.js'
 import MovieGrid from './MovieGrid.jsx'
+import { imageUrl } from './movieImages.js'
+
+const MOVIE_DETAILS_CACHE_KEY = 'picks4u:movie-details-cache:v1'
+
+function readMovieDetailsCache() {
+  if (typeof window === 'undefined') return {}
+
+  try {
+    const stored = window.localStorage.getItem(MOVIE_DETAILS_CACHE_KEY)
+    if (!stored) return {}
+    const cache = JSON.parse(stored)
+    if (!cache || typeof cache !== 'object' || Array.isArray(cache)) return {}
+
+    return Object.fromEntries(Object.entries(cache).filter(([movieId, movie]) => (
+      movie
+      && typeof movie === 'object'
+      && movie.movie_id === movieId
+      && typeof movie.title === 'string'
+    )))
+  } catch (error) {
+    console.warn('Movie detail local cache could not be read.', error)
+    return {}
+  }
+}
+
+function storeMovieDetails(movie) {
+  if (typeof window === 'undefined') return
+
+  try {
+    const cache = readMovieDetailsCache()
+    cache[movie.movie_id] = movie
+    window.localStorage.setItem(MOVIE_DETAILS_CACHE_KEY, JSON.stringify(cache))
+  } catch (error) {
+    console.warn('Movie detail local cache could not be written.', error)
+  }
+}
+
+function waitForRetry(signal) {
+  return new Promise((resolve, reject) => {
+    let timer
+    const cleanup = () => signal.removeEventListener('abort', handleAbort)
+    const handleAbort = () => {
+      window.clearTimeout(timer)
+      cleanup()
+      const error = new Error('Movie detail refresh was cancelled.')
+      error.name = 'AbortError'
+      reject(error)
+    }
+
+    if (signal.aborted) {
+      handleAbort()
+      return
+    }
+
+    timer = window.setTimeout(() => {
+      cleanup()
+      resolve()
+    }, 4000)
+    signal.addEventListener('abort', handleAbort, { once: true })
+  })
+}
 
 function MovieLibrary({
   rows,
@@ -13,7 +74,8 @@ function MovieLibrary({
   updateDisplayName,
 }) {
   const [activeTab, setActiveTab] = useState('watched')
-  const [details, setDetails] = useState([])
+  const [detailsById, setDetailsById] = useState(readMovieDetailsCache)
+  const detailsByIdRef = useRef(detailsById)
   const [detailsStatus, setDetailsStatus] = useState('idle')
   const [detailsError, setDetailsError] = useState('')
   const [detailsAttempt, setDetailsAttempt] = useState(0)
@@ -21,6 +83,10 @@ function MovieLibrary({
   const [name, setName] = useState(displayName)
   const [nameSaving, setNameSaving] = useState(false)
   const [nameError, setNameError] = useState('')
+  const uniqueRows = useMemo(
+    () => [...new Map(rows.map((row) => [row.movie_id, row])).values()],
+    [rows],
+  )
 
   useEffect(() => {
     setName(displayName)
@@ -45,14 +111,46 @@ function MovieLibrary({
 
     const controller = new AbortController()
     let active = true
-    setDetailsStatus('loading')
     setDetailsError('')
-    const uniqueRows = [...new Map(rows.map((row) => [row.movie_id, row])).values()]
+    const rowsToRefresh = uniqueRows.filter((row) => (
+      !detailsByIdRef.current[row.movie_id]
+      || !imageUrl(detailsByIdRef.current[row.movie_id].backdrop_url, 'w1280')
+    ))
+    if (rowsToRefresh.length === 0) {
+      setDetailsStatus('success')
+      return () => {
+        active = false
+        controller.abort()
+      }
+    }
 
-    Promise.all(uniqueRows.map(async (row) => {
+    setDetailsStatus('loading')
+
+    Promise.all(rowsToRefresh.map(async (row) => {
       try {
-        const movie = await getMovieDetails(row.movie_id, controller.signal)
-        return { ...movie, tmdb_id: movie.tmdb_id || row.tmdb_id || null }
+        let movie
+        try {
+          movie = await getMovieDetails(row.movie_id, controller.signal)
+        } catch (fetchError) {
+          if (fetchError.name === 'AbortError') throw fetchError
+          await waitForRetry(controller.signal)
+          movie = await getMovieDetails(row.movie_id, controller.signal)
+        }
+
+        if (!active) return { movie_id: row.movie_id }
+        const cachedMovie = detailsByIdRef.current[row.movie_id]
+        const resolvedMovie = {
+          ...cachedMovie,
+          ...movie,
+          backdrop_url: imageUrl(movie.backdrop_url, 'w1280')
+            ? movie.backdrop_url
+            : cachedMovie?.backdrop_url || movie.backdrop_url,
+          tmdb_id: movie.tmdb_id || cachedMovie?.tmdb_id || row.tmdb_id || null,
+        }
+        storeMovieDetails(resolvedMovie)
+        detailsByIdRef.current = { ...detailsByIdRef.current, [resolvedMovie.movie_id]: resolvedMovie }
+        setDetailsById(detailsByIdRef.current)
+        return resolvedMovie
       } catch (fetchError) {
         if (fetchError.name === 'AbortError') throw fetchError
         return { movie_id: row.movie_id, error: fetchError.message }
@@ -61,11 +159,10 @@ function MovieLibrary({
       .then((results) => {
         if (!active) return
         const failed = results.filter((movie) => movie.error)
-        setDetails(results.filter((movie) => !movie.error))
         setDetailsError(failed.length
           ? `${failed.length} saved ${failed.length === 1 ? 'movie could' : 'movies could'} not be loaded from the catalogue.`
           : '')
-        setDetailsStatus('success')
+        setDetailsStatus(failed.length ? 'error' : 'success')
       })
       .catch((fetchError) => {
         if (!active || fetchError.name === 'AbortError') return
@@ -77,12 +174,16 @@ function MovieLibrary({
       active = false
       controller.abort()
     }
-  }, [detailsAttempt, rows, status])
+  }, [detailsAttempt, uniqueRows, status])
 
-  const visibleMovies = details.filter((movie) => (
-    rows.some((row) => row.movie_id === movie.movie_id && row.status === activeTab)
-  ))
-  const count = rows.filter((row) => row.status === activeTab).length
+  const visibleMovies = uniqueRows
+    .filter((row) => row.status === activeTab && detailsById[row.movie_id])
+    .map((row) => ({
+      ...detailsById[row.movie_id],
+      tmdb_id: detailsById[row.movie_id].tmdb_id || row.tmdb_id || null,
+    }))
+  const hasCachedDetails = uniqueRows.some((row) => detailsById[row.movie_id])
+  const count = uniqueRows.filter((row) => row.status === activeTab).length
 
   return (
     <section className="content-section library-section" id="my-library" aria-labelledby="library-title">
@@ -163,7 +264,7 @@ function MovieLibrary({
           <button className="text-button" type="button" onClick={onRetry}>Try again</button>
         </div>
       )}
-      {status === 'success' && detailsStatus === 'loading' && (
+      {status === 'success' && detailsStatus === 'loading' && !hasCachedDetails && (
         <p className="library-message" role="status">Loading movie details…</p>
       )}
       {detailsError && <p className="library-message library-message--error" role="status">{detailsError}</p>}
@@ -172,14 +273,14 @@ function MovieLibrary({
           Retry movie details
         </button>
       )}
-      {status === 'success' && detailsStatus === 'success' && count === 0 && (
+      {status === 'success' && detailsStatus !== 'error' && count === 0 && (
         <p className="library-message">
           {activeTab === 'watched'
             ? 'Movies you mark as watched will appear here.'
             : 'Movies you save to Watch Next will appear here.'}
         </p>
       )}
-      {status === 'success' && detailsStatus === 'success' && count > 0 && visibleMovies.length > 0 && (
+      {status === 'success' && count > 0 && visibleMovies.length > 0 && (
         <MovieGrid movies={visibleMovies} onSelect={onSelect} />
       )}
       {status === 'success' && detailsStatus === 'success' && count > 0 && visibleMovies.length === 0 && (

@@ -99,8 +99,21 @@ class TMDBService:
             return f"imdb:{normalized_imdb_id}", "imdb", normalized_imdb_id
         return None
 
-    def get_movie_artwork(self, tmdb_id=None, imdb_id=None):
-        identity = self._identity(tmdb_id, imdb_id)
+    @classmethod
+    def _artwork_identity(cls, tmdb_id, imdb_id, title, year):
+        identity = cls._identity(tmdb_id, imdb_id)
+        if identity is not None:
+            return identity
+
+        normalized_title = title.strip() if isinstance(title, str) else ""
+        if not normalized_title:
+            return None
+        year_key = cls._normalize_year(year) or ""
+        cache_key = f"title:{normalized_title.casefold()}:{year_key}"
+        return cache_key, "title", normalized_title
+
+    def get_movie_artwork(self, tmdb_id=None, imdb_id=None, title=None, year=None):
+        identity = self._artwork_identity(tmdb_id, imdb_id, title, year)
         if not self._token or identity is None:
             return _empty_artwork()
 
@@ -132,7 +145,13 @@ class TMDBService:
         artwork = _empty_artwork()
         cache_ttl = self.FAILURE_CACHE_TTL_SECONDS
         try:
-            artwork, cache_ttl = self._fetch_artwork(identity_type, identity_value)
+            artwork, cache_ttl = self._fetch_artwork(
+                identity_type,
+                identity_value,
+                title=title,
+                year=year,
+                imdb_id=imdb_id,
+            )
         finally:
             with self._lock:
                 self._cache[cache_key] = (time.monotonic() + cache_ttl, artwork)
@@ -149,10 +168,15 @@ class TMDBService:
         for movie in records:
             tmdb_id = movie.get("tmdb_id") if isinstance(movie, Mapping) else None
             imdb_id = movie.get("imdb_id") if isinstance(movie, Mapping) else None
-            identity = self._identity(tmdb_id, imdb_id) if self._token else None
+            title = movie.get("title") if isinstance(movie, Mapping) else None
+            year = movie.get("year") if isinstance(movie, Mapping) else None
+            identity = (
+                self._artwork_identity(tmdb_id, imdb_id, title, year)
+                if self._token else None
+            )
             identities.append(identity)
             if identity is not None:
-                requests_by_key.setdefault(identity[0], (tmdb_id, imdb_id))
+                requests_by_key.setdefault(identity[0], (tmdb_id, imdb_id, title, year))
 
         if not requests_by_key:
             return [_empty_artwork() for _ in records]
@@ -168,42 +192,137 @@ class TMDBService:
             for identity in identities
         ]
 
-    def _fetch_artwork(self, identity_type, identity_value):
+    def _fetch_artwork(self, identity_type, identity_value, title=None, year=None, imdb_id=None):
+        if identity_type == "tmdb":
+            payload, cacheable = self._request_json(
+                f"{TMDB_API_BASE}/movie/{quote(identity_value, safe='')}"
+            )
+            artwork = self._artwork_from_payload(payload or {})
+            cache_ttl = (
+                self.CACHE_TTL_SECONDS
+                if payload is not None or cacheable
+                else self.FAILURE_CACHE_TTL_SECONDS
+            )
+            if artwork["backdrop_url"]:
+                return artwork, self.CACHE_TTL_SECONDS
+
+            fallback, fallback_ttl = self._fetch_imdb_artwork(imdb_id, title, year)
+            merged = self._merge_artworks(artwork, fallback)
+            if merged["backdrop_url"]:
+                return merged, fallback_ttl
+            return merged, min(cache_ttl, fallback_ttl)
+
         if identity_type == "imdb":
+            return self._fetch_imdb_artwork(identity_value, title, year)
+
+        return self._search_movie_artwork(identity_value, year)
+
+    def _fetch_imdb_artwork(self, imdb_id, title, year):
+        identity = self._identity(None, imdb_id)
+        artwork = _empty_artwork()
+        cache_ttl = self.CACHE_TTL_SECONDS
+        payload = None
+
+        if identity is not None:
+            _, _, identity_value = identity
             query = urlencode({"external_source": "imdb_id"})
             url = f"{TMDB_API_BASE}/find/{quote(identity_value, safe='')}?{query}"
             payload, cacheable = self._request_json(url)
             if payload is None:
-                return _empty_artwork(), (
+                cache_ttl = (
                     self.CACHE_TTL_SECONDS if cacheable else self.FAILURE_CACHE_TTL_SECONDS
                 )
-            movie_results = payload.get("movie_results")
-            if not isinstance(movie_results, list):
-                return _empty_artwork(), self.FAILURE_CACHE_TTL_SECONDS
-            match = next(
-                (
-                    result for result in movie_results
-                    if isinstance(result, dict)
-                    and normalize_tmdb_id(result.get("id")) is not None
-                ),
-                None,
-            )
-            if match is None:
-                return _empty_artwork(), self.CACHE_TTL_SECONDS
-            artwork = self._artwork_from_payload(match)
-            if artwork["poster_url"] or artwork["backdrop_url"]:
-                return artwork, self.CACHE_TTL_SECONDS
-            movie_id = normalize_tmdb_id(match.get("id"))
-        else:
-            movie_id = identity_value
+            else:
+                movie_results = payload.get("movie_results")
+                match = self._first_result(movie_results)
+                if match is None and not movie_results:
+                    match = self._first_result(payload.get("tv_results"))
+                    if match is None:
+                        match = self._first_result(payload.get("tv_episode_results"))
+                artwork = self._artwork_from_payload(match or {})
 
-        payload, cacheable = self._request_json(f"{TMDB_API_BASE}/movie/{quote(movie_id, safe='')}")
+        if artwork["backdrop_url"]:
+            return artwork, cache_ttl
+
+        if isinstance(title, str) and title.strip():
+            searched, search_ttl = self._search_movie_artwork(title, year)
+            return self._merge_artworks(artwork, searched), search_ttl
+
+        if payload is None:
+            return artwork, cache_ttl
+
+        match = self._first_result(payload.get("movie_results"))
+        movie_id = normalize_tmdb_id(match.get("id")) if match else None
+        if movie_id is None:
+            return artwork, cache_ttl
+
+        details, cacheable = self._request_json(
+            f"{TMDB_API_BASE}/movie/{quote(movie_id, safe='')}"
+        )
+        if details is None:
+            cache_ttl = (
+                self.CACHE_TTL_SECONDS if cacheable else self.FAILURE_CACHE_TTL_SECONDS
+            )
+            return artwork, cache_ttl
+        return self._merge_artworks(artwork, self._artwork_from_payload(details)), self.CACHE_TTL_SECONDS
+
+    @staticmethod
+    def _first_result(results):
+        if not isinstance(results, list):
+            return None
+        return next(
+            (
+                result for result in results
+                if isinstance(result, dict)
+                and normalize_tmdb_id(result.get("id")) is not None
+            ),
+            None,
+        )
+
+    def _search_movie_artwork(self, title, year):
+        title = title.strip() if isinstance(title, str) else ""
+        if not title:
+            return _empty_artwork(), self.CACHE_TTL_SECONDS
+
+        params = {
+            "query": title,
+            "include_adult": "false",
+            "page": 1,
+        }
+        normalized_year = self._normalize_year(year)
+        if normalized_year is not None:
+            params["year"] = normalized_year
+
+        url = f"{TMDB_API_BASE}/search/movie?" + urlencode(params)
+        payload, cacheable = self._request_json(url)
         if payload is None:
             return _empty_artwork(), (
                 self.CACHE_TTL_SECONDS if cacheable else self.FAILURE_CACHE_TTL_SECONDS
             )
+        match = self._first_result(payload.get("results"))
+        return self._artwork_from_payload(match or {}), self.CACHE_TTL_SECONDS
 
-        return self._artwork_from_payload(payload), self.CACHE_TTL_SECONDS
+    @staticmethod
+    def _normalize_year(year):
+        try:
+            numeric_year = Decimal(str(year).strip())
+            if (
+                not isinstance(year, bool)
+                and numeric_year.is_finite()
+                and numeric_year == numeric_year.to_integral_value()
+                and 1800 <= numeric_year <= 9999
+            ):
+                return str(int(numeric_year))
+        except (InvalidOperation, ValueError, TypeError):
+            pass
+        return None
+
+    @classmethod
+    def _merge_artworks(cls, primary, fallback):
+        return cls._artwork_from_payload({
+            "poster_path": primary.get("poster_path") or fallback.get("poster_path"),
+            "backdrop_path": primary.get("backdrop_path") or fallback.get("backdrop_path"),
+        })
 
     @staticmethod
     def _artwork_from_payload(payload):

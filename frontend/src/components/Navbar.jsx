@@ -30,11 +30,17 @@ function Navbar({
   const [focused, setFocused] = useState(false)
   const [activeIndex, setActiveIndex] = useState(-1)
   const [dismissed, setDismissed] = useState(false)
+  const [hiddenOnScroll, setHiddenOnScroll] = useState(false)
   const wrapperRef = useRef(null)
+  const previousScrollYRef = useRef(0)
   const queryText = query.trim()
   const visibleSuggestions = suggestions.slice(0, 12)
   const expanded = focused && !dismissed && queryText.length > 0
   const listId = 'movie-search-results'
+  const fullDisplayName = typeof displayName === 'string' ? displayName : ''
+  const mobileDisplayName = fullDisplayName.length > 5
+    ? `${fullDisplayName.slice(0, 5)}…`
+    : fullDisplayName
 
   useEffect(() => {
     if (!focused) return undefined
@@ -44,6 +50,35 @@ function Navbar({
     document.addEventListener('pointerdown', closeOnOutsideClick)
     return () => document.removeEventListener('pointerdown', closeOnOutsideClick)
   }, [focused])
+
+  useEffect(() => {
+    previousScrollYRef.current = window.scrollY
+
+    function updateVisibility() {
+      const currentScrollY = window.scrollY
+      if (window.innerWidth > 768 || currentScrollY <= 60) {
+        setHiddenOnScroll(false)
+      } else if (currentScrollY > previousScrollYRef.current + 2) {
+        setHiddenOnScroll(true)
+      } else if (currentScrollY < previousScrollYRef.current - 2) {
+        setHiddenOnScroll(false)
+      }
+      previousScrollYRef.current = currentScrollY
+    }
+
+    window.addEventListener('scroll', updateVisibility, { passive: true })
+    window.addEventListener('resize', updateVisibility)
+    return () => {
+      window.removeEventListener('scroll', updateVisibility)
+      window.removeEventListener('resize', updateVisibility)
+    }
+  }, [])
+
+  function goHome(event) {
+    event.preventDefault()
+    onHome()
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
 
   function choose(movie) {
     const movieId = movie.movie_id ?? movie.Movie_ID
@@ -86,9 +121,9 @@ function Navbar({
   }
 
   return (
-    <header className="site-header">
+    <header className={hiddenOnScroll ? 'site-header site-header--hidden' : 'site-header'}>
       <nav className="nav-wrap" aria-label="Main navigation">
-        <a className="brand" href="#home" aria-label="Picks4U home" onClick={onHome}>
+        <a className="brand" href="#home" aria-label="Picks4U home" onClick={goHome}>
           <img className="brand-mark" src={imageAssets.logo} alt="" aria-hidden="true" />
           <span>Picks4U</span>
         </a>
@@ -212,8 +247,11 @@ function Navbar({
               <button className="button button--outline nav-library" type="button" onClick={onLibrary}>
                 My Library
               </button>
-              <span className="nav-user-name">{displayName}</span>
-              <button className="button button--outline nav-sign-in" type="button" onClick={onSignOut}>
+              <span className="nav-user-name" title={fullDisplayName}>
+                <span className="nav-user-name__desktop">{fullDisplayName}</span>
+                <span className="nav-user-name__mobile">{mobileDisplayName}</span>
+              </span>
+              <button className="button button--outline nav-sign-in" type="button" title={fullDisplayName} onClick={onSignOut}>
                 Sign Out
               </button>
             </>

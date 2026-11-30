@@ -9,6 +9,7 @@ import MovieGrid from './components/MovieGrid.jsx'
 import Navbar from './components/Navbar.jsx'
 import RecommendationControls from './components/RecommendationControls.jsx'
 import SuggestionModal from './components/SuggestionModal.jsx'
+import AdminLinkModal from './components/AdminLinkModal.jsx'
 import { useUserMovies } from './context/AuthContext.jsx'
 import { getMovieDetails, getRecommendations, searchMovies } from './services/api.js'
 import { useDebounce } from './hooks/useDebounce.js'
@@ -69,6 +70,14 @@ function App() {
   const [recommendations, setRecommendations] = useState([])
   const [recommendationState, setRecommendationState] = useState({ status: 'idle', error: '' })
   const [suggestionOpen, setSuggestionOpen] = useState(false)
+  const [adminLinkOpen, setAdminLinkOpen] = useState(false)
+  const [customActionUrl, setCustomActionUrl] = useState(() => {
+    try {
+      return window.localStorage.getItem('picks4u:custom-action-url') || ''
+    } catch {
+      return ''
+    }
+  })
   const [suggestionTitle, setSuggestionTitle] = useState('')
   const [libraryOpen, setLibraryOpen] = useState(false)
   const [searchNavigationAttempt, setSearchNavigationAttempt] = useState(0)
@@ -87,6 +96,7 @@ function App() {
   const searchSectionRef = useRef(null)
   const detailsRef = useRef(null)
   const libraryRef = useRef(null)
+  const healthPingStartedRef = useRef(false)
   const [selectionVersion, setSelectionVersion] = useState(0)
   const selectionVersionRef = useRef(0)
   const pendingDetailsScrollRef = useRef(0)
@@ -106,6 +116,47 @@ function App() {
       ? detailsResult.status
       : 'loading'
   const movie = isCurrentDetails ? detailsResult.movie : null
+
+  useEffect(() => {
+    if (healthPingStartedRef.current) return
+    healthPingStartedRef.current = true
+    fetch('/api/health', { method: 'GET', cache: 'no-store' })
+      .catch((error) => console.warn('Backend wake-up ping failed.', error))
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    fetch('/api/admin/link', { method: 'GET', cache: 'no-store' })
+      .then((response) => response.ok ? response.json() : null)
+      .then((data) => {
+        if (!active || !data) return
+        const nextUrl = typeof data.url === 'string' ? data.url : ''
+        setCustomActionUrl(nextUrl)
+        try {
+          if (nextUrl) {
+            window.localStorage.setItem('picks4u:custom-action-url', nextUrl)
+          } else {
+            window.localStorage.removeItem('picks4u:custom-action-url')
+          }
+        } catch {}
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
+
+  function handleAdminLinkSuccess(url) {
+    const nextUrl = typeof url === 'string' ? url : ''
+    setCustomActionUrl(nextUrl)
+    try {
+      if (nextUrl) {
+        window.localStorage.setItem('picks4u:custom-action-url', nextUrl)
+      } else {
+        window.localStorage.removeItem('picks4u:custom-action-url')
+      }
+    } catch {}
+  }
 
   useEffect(() => {
     if (libraryOpen) libraryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -206,6 +257,12 @@ function App() {
     setSelectedId(movieId)
     setRecommendations([])
     setRecommendationState({ status: 'idle', error: '' })
+  }
+
+  function handleHomeClick(event) {
+    event.preventDefault()
+    setLibraryOpen(false)
+    window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
   function handleSearchQueryChange(value) {
@@ -380,7 +437,7 @@ function App() {
             )}
             {detailsStatus === 'success' && movie && (
               <>
-                <MovieDetails movie={movie} />
+                <MovieDetails movie={movie} customActionUrl={customActionUrl} />
                 <div className="recommendation-workspace">
                   <div className="section-heading recommendation-heading">
                     <div>
@@ -451,7 +508,7 @@ function App() {
         )}
       </main>
       <footer className="site-footer">
-        <a className="brand brand--footer" href="#home" aria-label="Picks4U home"><img className="brand-mark" src={imageAssets.logo} alt="" aria-hidden="true" /><span>Picks4U</span></a>
+        <a className="brand brand--footer" href="#home" aria-label="Picks4U home" onClick={handleHomeClick}><img className="brand-mark" src={imageAssets.logo} alt="" aria-hidden="true" /><span>Picks4U</span></a>
         <span>A better movie night starts with a good match.</span>
         <div className="tmdb-attribution">
           <a href="https://www.themoviedb.org/" target="_blank" rel="noreferrer" aria-label="TMDB website">
@@ -462,8 +519,25 @@ function App() {
           </a>
           <span>This product uses the TMDB API but is not endorsed or certified by TMDB.</span>
         </div>
-        <a href="#home">Back to top ↑</a>
+        <span className="footer-actions">
+          <a href="#home" onClick={handleHomeClick}>Back to top ↑</a>
+          <button
+            className="footer-admin-trigger"
+            type="button"
+            aria-label="Configure action link"
+            title="Configure action link"
+            onClick={() => setAdminLinkOpen(true)}
+          >
+            •
+          </button>
+        </span>
       </footer>
+      <AdminLinkModal
+        open={adminLinkOpen}
+        initialUrl={customActionUrl}
+        onClose={() => setAdminLinkOpen(false)}
+        onSuccess={handleAdminLinkSuccess}
+      />
       {suggestionOpen && (
         <SuggestionModal
           initialTitle={suggestionTitle}

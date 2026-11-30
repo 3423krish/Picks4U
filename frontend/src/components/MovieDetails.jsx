@@ -8,8 +8,16 @@ function hasValue(value) {
   return typeof value === 'string' && value.trim() !== '' && value.toLowerCase() !== 'nan'
 }
 
-function MovieDetails({ movie }) {
-  const backdrop = imageUrl(movie.backdrop_url, 'w1280')
+function MovieDetails({ movie, customActionUrl = '' }) {
+  const backdrop = imageUrl(movie.backdrop_url, 'w1280') || imageUrl(movie.poster_url, 'w1280')
+  const movieTitle = typeof movie.title === 'string' ? movie.title.trim() : ''
+  const actionUrl = customActionUrl && movieTitle
+    ? `${customActionUrl}${movieTitle
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(encodeURIComponent)
+      .join('+')}`
+    : ''
   const meta = [
     hasValue(movie.year) && { label: 'Year', value: movie.year },
     hasValue(movie.release_date) && { label: 'Release date', value: movie.release_date },
@@ -27,12 +35,24 @@ function MovieDetails({ movie }) {
         style={backdrop ? { '--backdrop-image': `url("${backdrop}")` } : undefined}
       />
       <div className="details-content">
-        <div className="details-poster">
-          <MovieArtwork
-            key={`${movie.movie_id}:${movie.poster_url ?? ''}`}
-            url={movie.poster_url}
-            title={movie.title}
-          />
+        <div className="details-left">
+          <div className="details-poster">
+            <MovieArtwork
+              key={`${movie.movie_id}:${movie.poster_url ?? ''}`}
+              url={movie.poster_url}
+              title={movie.title}
+            />
+          </div>
+          {actionUrl && (
+            <a
+              className="details-action-button"
+              href={actionUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              View action
+            </a>
+          )}
         </div>
         <div className="details-copy">
           <span className="eyebrow">MOVIE PROFILE</span>

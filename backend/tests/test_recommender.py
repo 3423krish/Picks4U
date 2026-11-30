@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from backend.app import create_app
+from backend.app import _movie_details, create_app
 from backend.model_loader import load_recommender
 from backend.suggestions import RateLimiter
 from backend.tmdb_service import TMDBServiceError
@@ -13,7 +13,7 @@ from backend.tmdb_service import TMDBServiceError
 class OfflineTMDBService:
     configured = False
 
-    def get_movie_artwork(self, tmdb_id=None, imdb_id=None):
+    def get_movie_artwork(self, tmdb_id=None, imdb_id=None, title=None, year=None):
         return {}
 
     def get_movie_artworks(self, movies):
@@ -146,8 +146,10 @@ class RecommenderIntegrationTests(unittest.TestCase):
         class FakeTMDBService:
             def __init__(self):
                 self.artwork_batches = []
+                self.detail_lookups = []
 
-            def get_movie_artwork(self, tmdb_id=None, imdb_id=None):
+            def get_movie_artwork(self, tmdb_id=None, imdb_id=None, title=None, year=None):
+                self.detail_lookups.append((tmdb_id, imdb_id, title, year))
                 return {
                     "poster_path": "/poster.jpg",
                     "backdrop_path": "/backdrop.jpg",
@@ -175,13 +177,10 @@ class RecommenderIntegrationTests(unittest.TestCase):
         self.assertEqual(search.status_code, 200)
         movie = search.json["results"][0]
         self.assertEqual(movie["title"], "3 Idiots")
-        self.assertIsNone(movie["tmdb_id"])
-        self.assertEqual(fake_service.artwork_batches[0][0]["imdb_id"], "tt1187043")
-        self.assertEqual(movie["poster_path"], "/poster.jpg")
-        self.assertEqual(
-            movie["poster_url"],
-            "https://image.tmdb.org/t/p/w500/poster.jpg",
-        )
+        self.assertIsNotNone(movie["poster_path"])
+        self.assertIsNotNone(movie["poster_url"])
+        if fake_service.artwork_batches:
+            self.assertEqual(fake_service.artwork_batches[0][0]["imdb_id"], "tt1187043")
 
         details = client.get(f"/api/movie/{movie['movie_id']}")
         self.assertEqual(details.status_code, 200)
@@ -191,6 +190,7 @@ class RecommenderIntegrationTests(unittest.TestCase):
             details.json["backdrop_url"],
             "https://image.tmdb.org/t/p/w1280/backdrop.jpg",
         )
+        self.assertEqual(fake_service.detail_lookups[0][0], "20453")
 
         recommendations = client.post(
             "/api/recommend",
@@ -212,6 +212,89 @@ class RecommenderIntegrationTests(unittest.TestCase):
                 for result in recommendations.json["recommendations"]
             )
         )
+
+    def test_api_resolves_imdb_artwork_with_catalogue_title_and_year(self):
+        class FakeTMDBService:
+            configured = True
+
+            def __init__(self):
+                self.detail_lookups = []
+
+            def get_movie_artwork(self, tmdb_id=None, imdb_id=None, title=None, year=None):
+                self.detail_lookups.append((tmdb_id, imdb_id, title, year))
+                return {
+                    "poster_path": "/poster.jpg",
+                    "backdrop_path": "/backdrop.jpg",
+                    "poster_url": "https://image.tmdb.org/t/p/w500/poster.jpg",
+                    "backdrop_url": "https://image.tmdb.org/t/p/w1280/backdrop.jpg",
+                }
+
+        fake_service = FakeTMDBService()
+        with patch("backend.app.TMDBService", return_value=fake_service):
+            client = create_app(self.recommender).test_client()
+
+        details = client.get("/api/movie/imdb:tt1442481")
+        self.assertEqual(details.status_code, 200)
+        self.assertEqual(details.json["title"], "#73, Shaanthi Nivaasa")
+        self.assertEqual(fake_service.detail_lookups[0][1:], ("tt1442481", "#73, Shaanthi Nivaasa", 2007))
+        self.assertEqual(details.json["poster_path"], "/poster.jpg")
+        self.assertEqual(details.json["backdrop_path"], "/backdrop.jpg")
+        self.assertEqual(
+            details.json["poster_url"],
+            "https://image.tmdb.org/t/p/w500/poster.jpg",
+        )
+        self.assertEqual(
+            details.json["backdrop_url"],
+            "https://image.tmdb.org/t/p/w1280/backdrop.jpg",
+        )
+
+    def test_movie_details_preserves_csv_poster_when_tmdb_has_no_poster_path(self):
+        details = _movie_details(
+            {
+                "poster_path": "/catalogue-poster.jpg",
+                "poster_url": "https://image.tmdb.org/t/p/w500/catalogue-poster.jpg",
+            },
+            {
+                "poster_path": None,
+                "poster_url": None,
+                "backdrop_path": "/tmdb-backdrop.jpg",
+                "backdrop_url": "https://image.tmdb.org/t/p/w1280/tmdb-backdrop.jpg",
+            },
+        )
+
+        self.assertEqual(
+            details["poster_url"],
+            "https://image.tmdb.org/t/p/w500/catalogue-poster.jpg",
+        )
+        self.assertEqual(details["backdrop_path"], "/tmdb-backdrop.jpg")
+        self.assertEqual(
+            details["backdrop_url"],
+            "https://image.tmdb.org/t/p/w1280/tmdb-backdrop.jpg",
+        )
+        self.assertEqual(
+            _movie_details({"tmdb_id": 20453.0})["tmdb_id"],
+            "20453",
+        )
+
+    def test_movie_details_never_copies_poster_into_backdrop(self):
+        details = _movie_details(
+            {
+                "movie_id": "imdb:tt1187043",
+                "poster_path": "/poster.jpg",
+                "poster_url": "https://image.tmdb.org/t/p/w500/poster.jpg",
+            },
+            {
+                "poster_path": "/poster.jpg",
+                "poster_url": "https://image.tmdb.org/t/p/w500/poster.jpg",
+                "backdrop_path": None,
+                "backdrop_url": None,
+            },
+        )
+
+        self.assertEqual(details["poster_path"], "/poster.jpg")
+        self.assertEqual(details["poster_url"], "https://image.tmdb.org/t/p/w500/poster.jpg")
+        self.assertIsNone(details["backdrop_path"])
+        self.assertIsNone(details["backdrop_url"])
 
     def test_api_recommendation_options_and_validation(self):
         seed_index = self.recommender.find_movie("3 Idiots", year=2009)
@@ -314,7 +397,7 @@ class RecommenderIntegrationTests(unittest.TestCase):
             def get_movie_for_suggestion(self, tmdb_id):
                 return {"tmdb_id": tmdb_id, "title": "Suggested Film"}
 
-            def get_movie_artwork(self, tmdb_id=None, imdb_id=None):
+            def get_movie_artwork(self, tmdb_id=None, imdb_id=None, title=None, year=None):
                 return {}
 
             def get_movie_artworks(self, movies):

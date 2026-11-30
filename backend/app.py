@@ -18,6 +18,12 @@ from .suggestions import (
     validate_suggestion,
 )
 from .tmdb_service import TMDBService, TMDBServiceError, normalize_tmdb_id, tmdb_image_url
+from .admin_link import (
+    PasswordRateLimiter,
+    load_admin_link,
+    save_admin_link,
+    verify_admin_password,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -42,11 +48,13 @@ def _json_value(value):
 
 def _movie_details(movie, artwork=None):
     artwork = artwork or {}
+    tmdb_id = normalize_tmdb_id(_json_value(movie.get("tmdb_id")))
     poster_path = artwork.get("poster_path") or _json_value(movie.get("poster_path"))
     backdrop_path = artwork.get("backdrop_path") or _json_value(movie.get("backdrop_path"))
+    csv_poster_url = _json_value(movie.get("poster_url"))
     return {
         "movie_id": _json_value(movie.get("movie_id")),
-        "tmdb_id": _json_value(movie.get("tmdb_id")),
+        "tmdb_id": tmdb_id,
         "imdb_id": _json_value(movie.get("imdb_id")),
         "title": _json_value(movie.get("title")),
         "original_title": _json_value(movie.get("original_title")),
@@ -65,7 +73,7 @@ def _movie_details(movie, artwork=None):
         "cast": list(movie.get("cast_display", [])),
         "poster_path": poster_path,
         "backdrop_path": backdrop_path,
-        "poster_url": artwork.get("poster_url") or tmdb_image_url(poster_path, "w500"),
+        "poster_url": artwork.get("poster_url") or csv_poster_url or tmdb_image_url(poster_path, "w500"),
         "backdrop_url": artwork.get("backdrop_url") or tmdb_image_url(backdrop_path, "w1280"),
         "source": _json_value(movie.get("source")),
     }
@@ -89,7 +97,7 @@ def _resolve_artworks_fast(movie_rows, tmdb_service):
         else:
             missing_indices.append(idx)
             missing_queries.append({
-                "tmdb_id": movie.get("tmdb_id"),
+                "tmdb_id": normalize_tmdb_id(_json_value(movie.get("tmdb_id"))),
                 "imdb_id": movie.get("imdb_id"),
             })
 
@@ -149,6 +157,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None):
         limit=_rate_limit_from_env("RATE_LIMIT_TMDB_PER_HOUR", 600),
         window=3600,
     )
+    password_limiter = PasswordRateLimiter(limit=5, window=900)
 
     @app.errorhandler(413)
     def request_too_large(_exception):
@@ -162,6 +171,45 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None):
             "catalogue_count": engine.N,
             "language_count": len(engine.languages()),
         })
+
+    @app.route("/api/admin/link", methods=["GET"])
+    def get_admin_link():
+        try:
+            return jsonify(load_admin_link())
+        except OSError:
+            LOGGER.exception("Could not read the admin link.")
+            return _error("The admin link could not be loaded.", 503)
+
+    @app.route("/api/admin/link", methods=["POST"])
+    def update_admin_link():
+        client_ip = request.remote_addr or "unknown"
+        if not password_limiter.allow(client_ip):
+            return _error("Too many password attempts. Please try again later.", 429)
+
+        password_hash = os.getenv("ADMIN_LINK_PASSWORD_HASH", "").strip()
+        plain_password = os.getenv("ADMIN_LINK_PASSWORD", "").strip()
+        if not password_hash and not plain_password:
+            return _error("Admin link password is not configured.", 503)
+
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return _error("Request body must be a JSON object.", 400)
+        password = payload.get("password")
+        url = payload.get("url")
+        if not isinstance(password, str) or not password:
+            return _error("Password is required.", 401)
+        if not verify_admin_password(password):
+            return _error("Invalid password.", 401)
+        if not isinstance(url, str):
+            return _error("Base URL must be text.", 400)
+        try:
+            record = save_admin_link(url)
+        except ValueError as error:
+            return _error(str(error), 400)
+        except OSError:
+            LOGGER.exception("Could not save the admin link.")
+            return _error("The admin link could not be saved.", 503)
+        return jsonify(record)
 
     @app.route("/api/languages", methods=["GET"])
     def languages():
@@ -241,19 +289,13 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None):
         if index is None:
             return _error(f"Movie '{movie_id}' was not found.", 404)
         movie = engine.m.iloc[index]
-        stored_poster = _json_value(movie.get("poster_path"))
-        if stored_poster and tmdb_image_url(stored_poster, "w500"):
-            artwork = {
-                "poster_path": stored_poster,
-                "poster_url": tmdb_image_url(stored_poster, "w500"),
-                "backdrop_path": stored_poster,
-                "backdrop_url": tmdb_image_url(stored_poster, "w1280"),
-            }
-        else:
-            artwork = current_app.config["TMDB_SERVICE"].get_movie_artwork(
-                movie.get("tmdb_id"),
-                movie.get("imdb_id"),
-            )
+        tmdb_service = current_app.config["TMDB_SERVICE"]
+        artwork = tmdb_service.get_movie_artwork(
+            normalize_tmdb_id(_json_value(movie.get("tmdb_id"))),
+            movie.get("imdb_id"),
+            title=movie.get("title"),
+            year=_json_value(movie.get("year")),
+        )
         return jsonify(_movie_details(movie, artwork))
 
     @app.route("/api/recommend", methods=["POST"])
