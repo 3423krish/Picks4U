@@ -65,6 +65,72 @@
   box-shadow: var(--glow-gold-subtle);
 }
 
+.search-scope {
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
+}
+
+.search-scope__trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+}
+
+.search-scope__trigger:hover,
+.search-scope__trigger:focus-visible {
+  color: var(--gold-champagne);
+  background: var(--surface-hover-alt);
+  outline: none;
+}
+
+.search-scope__chevron {
+  width: 12px !important;
+  height: 12px !important;
+}
+
+.search-scope__menu {
+  position: absolute;
+  z-index: 80;
+  top: calc(100% + 10px);
+  left: -8px;
+  width: max-content;
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border: 1px solid var(--border-gold);
+  border-radius: 8px;
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-card);
+}
+
+.search-scope__option {
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--text-body);
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.search-scope__option:hover,
+.search-scope__option:focus-visible,
+.search-scope__option[aria-checked="true"] {
+  color: var(--gold-champagne);
+  background: var(--surface-hover-alt);
+  outline: none;
+}
+
 .nav-search svg {
   width: 20px;
   height: 20px;
@@ -279,13 +345,86 @@
   gap: 10px;
 }
 
+.nav-account {
+  position: relative;
+  flex: 0 0 auto;
+}
+
 .nav-user-name {
   overflow: hidden;
+  min-height: 38px;
   max-width: 150px;
-  color: var(--gold-pale);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 10px;
+  border: 1px solid rgba(217, 201, 159, 0.26);
+  border-radius: 999px;
+  color: var(--gold-champagne);
+  background: rgba(16, 45, 34, 0.58);
   font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 160ms ease, background 160ms ease;
+}
+
+.nav-user-name:hover,
+.nav-user-name:focus-visible,
+.nav-user-name[aria-expanded="true"] {
+  border-color: var(--border-gold);
+  background: rgba(16, 45, 34, 0.9);
+  outline: none;
+}
+
+.nav-user-name__desktop,
+.nav-user-name__mobile {
+  overflow: hidden;
+  background: linear-gradient(120deg, #f6e27a 0%, #7ef2c2 55%, #d4af37 100%);
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.nav-user-name__chevron {
+  flex: 0 0 auto;
+  color: var(--gold-pale);
+  font-size: 16px;
+  line-height: 1;
+}
+
+.nav-account-menu {
+  position: absolute;
+  z-index: 80;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 148px;
+  padding: 6px;
+  border: 1px solid var(--border-gold);
+  border-radius: 8px;
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-card);
+}
+
+.nav-account-menu button {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--text-body);
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.nav-account-menu button:hover,
+.nav-account-menu button:focus-visible {
+  color: var(--gold-champagne);
+  background: var(--surface-hover-alt);
+  outline: none;
 }
 
 .nav-user-name__mobile {
@@ -637,6 +776,21 @@
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 18px;
+}
+
+.search-pagination {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin-top: 24px;
+}
+
+.search-pagination__error {
+  margin: 0;
+  color: var(--status-error-text);
+  font-size: 14px;
+  text-align: center;
 }
 
 .movie-grid--recommendations {
@@ -2252,6 +2406,10 @@
     height: 42px;
   }
 
+  .site-header .brand-name {
+    display: none;
+  }
+
   .nav-search-wrap {
     order: 3;
     width: 100%;
@@ -2277,7 +2435,9 @@
 
   .nav-user-name {
     min-width: 0;
-    max-width: 5ch;
+    max-width: 110px;
+    padding-right: 7px;
+    padding-left: 7px;
   }
 
   .nav-user-name__desktop {
@@ -2439,6 +2599,10 @@
     height: 38px;
   }
 
+  .site-header .brand-name {
+    display: none;
+  }
+
   .nav-actions .button {
     min-height: 38px;
     padding: 0 7px;
@@ -2523,7 +2687,7 @@
   }
 
   .nav-user-name {
-    max-width: 5ch;
+    max-width: 100px;
     font-size: 11px;
   }
 

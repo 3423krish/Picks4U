@@ -6,13 +6,15 @@ import Hero from './components/Hero.jsx'
 import MovieLibrary from './components/MovieLibrary.jsx'
 import MovieDetails from './components/MovieDetails.jsx'
 import MovieGrid from './components/MovieGrid.jsx'
-import Navbar from './components/Navbar.jsx'
+import Navbar, { SearchScopeMenu } from './components/Navbar.jsx'
 import RecommendationControls from './components/RecommendationControls.jsx'
 import SuggestionModal from './components/SuggestionModal.jsx'
 import AdminLinkModal from './components/AdminLinkModal.jsx'
 import { useUserMovies } from './context/AuthContext.jsx'
 import { getMovieDetails, getRecommendations, searchMovies } from './services/api.js'
 import { useDebounce } from './hooks/useDebounce.js'
+
+const MOVIE_SEARCH_PAGE_SIZE = 20
 
 function StatusMessage({ kind = 'empty', title, children, onRetry, actionLabel, onAction }) {
   return (
@@ -53,11 +55,17 @@ function App() {
   const [searchResult, setSearchResult] = useState({
     query: '',
     attempt: -1,
+    field: 'all',
     movies: [],
     status: 'idle',
     error: '',
   })
   const [searchAttempt, setSearchAttempt] = useState(0)
+  const [searchField, setSearchField] = useState('all')
+  const [hasMoreMovies, setHasMoreMovies] = useState(false)
+  const [nextMoviesOffset, setNextMoviesOffset] = useState(0)
+  const [isLoadingMoreMovies, setIsLoadingMoreMovies] = useState(false)
+  const [loadMoreMoviesError, setLoadMoreMoviesError] = useState('')
   const [selectedId, setSelectedId] = useState('')
   const [detailsResult, setDetailsResult] = useState({
     movieId: '',
@@ -93,6 +101,7 @@ function App() {
   const suggestionReturnFocusRef = useRef(null)
   const searchInputRef = useRef(null)
   const homeSearchInputRef = useRef(null)
+  const loadMoreMoviesAbortRef = useRef(null)
   const searchSectionRef = useRef(null)
   const detailsRef = useRef(null)
   const libraryRef = useRef(null)
@@ -103,7 +112,9 @@ function App() {
   const normalizedQuery = query.trim()
   const normalizedDebouncedQuery = (immediateSearchQuery || debouncedQuery).trim()
   const isDebouncing = normalizedQuery.length > 0 && normalizedQuery !== normalizedDebouncedQuery
-  const isCurrentSearch = searchResult.query === normalizedDebouncedQuery && searchResult.attempt === searchAttempt
+  const isCurrentSearch = searchResult.query === normalizedDebouncedQuery
+    && searchResult.attempt === searchAttempt
+    && searchResult.field === searchField
   const searchStatus = !normalizedQuery
     ? 'idle'
     : isDebouncing || !isCurrentSearch
@@ -158,21 +169,31 @@ function App() {
 
     const controller = new AbortController()
 
-    searchMovies(normalizedDebouncedQuery, 20, controller.signal)
-      .then((results) => {
+    searchMovies(
+      normalizedDebouncedQuery,
+      MOVIE_SEARCH_PAGE_SIZE,
+      0,
+      searchField,
+      controller.signal,
+    )
+      .then(({ movies, hasMore, nextOffset }) => {
         setSearchResult({
           query: normalizedDebouncedQuery,
           attempt: searchAttempt,
-          movies: results,
+          field: searchField,
+          movies,
           status: 'success',
           error: '',
         })
+        setHasMoreMovies(hasMore)
+        setNextMoviesOffset(nextOffset)
       })
       .catch((error) => {
         if (error.name !== 'AbortError') {
           setSearchResult({
             query: normalizedDebouncedQuery,
             attempt: searchAttempt,
+            field: searchField,
             movies: [],
             status: 'error',
             error: error.message,
@@ -181,7 +202,7 @@ function App() {
       })
 
     return () => controller.abort()
-  }, [normalizedDebouncedQuery, searchAttempt])
+  }, [normalizedDebouncedQuery, searchAttempt, searchField])
 
   useEffect(() => {
     if (!selectedId) return undefined
@@ -244,6 +265,7 @@ function App() {
   }
 
   function handleSearchQueryChange(value) {
+    resetMoviePagination()
     pendingDetailsScrollRef.current = 0
     setImmediateSearchQuery('')
     setQuery(value)
@@ -252,12 +274,73 @@ function App() {
   function handleSearchSubmit(value) {
     const searchQuery = value.trim()
     if (!searchQuery) return
+    resetMoviePagination()
     pendingDetailsScrollRef.current = 0
     setLibraryOpen(false)
     setQuery(searchQuery)
     setImmediateSearchQuery(searchQuery)
     setSearchAttempt((attempt) => attempt + 1)
     setSearchNavigationAttempt((attempt) => attempt + 1)
+  }
+
+  function handleSearchFieldChange(field) {
+    if (field === searchField) return
+    resetMoviePagination()
+    setSearchField(field)
+  }
+
+  function resetMoviePagination() {
+    loadMoreMoviesAbortRef.current?.abort()
+    loadMoreMoviesAbortRef.current = null
+    setHasMoreMovies(false)
+    setNextMoviesOffset(0)
+    setIsLoadingMoreMovies(false)
+    setLoadMoreMoviesError('')
+  }
+
+  async function handleLoadMoreMovies() {
+    if (
+      isLoadingMoreMovies
+      || !hasMoreMovies
+      || !isCurrentSearch
+      || searchStatus !== 'success'
+    ) return
+
+    const controller = new AbortController()
+    loadMoreMoviesAbortRef.current = controller
+    setIsLoadingMoreMovies(true)
+    setLoadMoreMoviesError('')
+    try {
+      const { movies, hasMore, nextOffset } = await searchMovies(
+        normalizedDebouncedQuery,
+        MOVIE_SEARCH_PAGE_SIZE,
+        nextMoviesOffset,
+        searchField,
+        controller.signal,
+      )
+      if (controller.signal.aborted) return
+      setSearchResult((current) => (
+        current.query === normalizedDebouncedQuery
+        && current.attempt === searchAttempt
+        && current.field === searchField
+          ? { ...current, movies: [...current.movies, ...movies] }
+          : current
+      ))
+      setHasMoreMovies(hasMore)
+      setNextMoviesOffset(nextOffset)
+    } catch (error) {
+      if (error.name !== 'AbortError') setLoadMoreMoviesError(error.message)
+    } finally {
+      if (loadMoreMoviesAbortRef.current === controller) {
+        loadMoreMoviesAbortRef.current = null
+        setIsLoadingMoreMovies(false)
+      }
+    }
+  }
+
+  function handleSearchRetry() {
+    resetMoviePagination()
+    setSearchAttempt((attempt) => attempt + 1)
   }
 
   function openSuggestion(title = '') {
@@ -312,6 +395,8 @@ function App() {
         onLibrary={() => setLibraryOpen(true)}
         onHome={() => setLibraryOpen(false)}
         displayName={displayName}
+        searchField={searchField}
+        onSearchFieldChange={handleSearchFieldChange}
       />
       {authError && (
         <div className="account-alert" role="alert">
@@ -352,21 +437,23 @@ function App() {
             </div>
             {normalizedQuery && (
               <span className="result-count">
-                {searchStatus === 'success' ? `${searchResult.movies.length} ${searchResult.movies.length === 1 ? 'title' : 'titles'}` : 'Searching'}
+                {searchStatus === 'success'
+                  ? `Showing ${searchResult.movies.length}${hasMoreMovies ? '+' : ''} ${searchResult.movies.length === 1 ? 'movie' : 'movies'}`
+                  : 'Searching'}
               </span>
             )}
           </div>
 
           <form className="home-search" role="search" onSubmit={(event) => event.preventDefault()}>
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <circle cx="10.8" cy="10.8" r="6.8" />
-              <path d="m16 16 4.5 4.5" />
-            </svg>
+            <SearchScopeMenu
+              searchField={searchField}
+              onChange={handleSearchFieldChange}
+            />
             <input
               ref={homeSearchInputRef}
               type="search"
-              aria-label="Search the catalogue by movie title"
-              placeholder="Search the catalogue by title…"
+              aria-label={searchField === 'all' ? 'Search titles, cast, and directors' : `Search by ${searchField}`}
+              placeholder={searchField === 'all' ? 'Search the catalogue by title…' : `Search by ${searchField}...`}
               autoComplete="off"
               value={query}
               onChange={(event) => handleSearchQueryChange(event.target.value)}
@@ -384,7 +471,7 @@ function App() {
             </StatusMessage>
           )}
           {normalizedQuery && searchStatus === 'error' && (
-            <StatusMessage kind="error" title="Search could not be completed" onRetry={() => setSearchAttempt((attempt) => attempt + 1)}>
+            <StatusMessage kind="error" title="Search could not be completed" onRetry={handleSearchRetry}>
               {searchResult.error}
             </StatusMessage>
           )}
@@ -395,11 +482,27 @@ function App() {
               actionLabel="Can’t find it? Suggest this movie"
               onAction={() => openSuggestion(normalizedQuery)}
             >
-              Try a different title or check the spelling.
+              Try a different title/cast/director or check the spelling.
             </StatusMessage>
           )}
           {normalizedQuery && searchStatus === 'success' && searchResult.movies.length > 0 && (
             <MovieGrid movies={searchResult.movies} onSelect={handleSelectMovie} />
+          )}
+          {normalizedQuery && searchStatus === 'success' && hasMoreMovies && (
+            <div className="search-pagination">
+              {loadMoreMoviesError && (
+                <p className="search-pagination__error" role="alert">{loadMoreMoviesError}</p>
+              )}
+              <button
+                className="button button--outline"
+                type="button"
+                onClick={handleLoadMoreMovies}
+                disabled={isLoadingMoreMovies}
+              >
+                {isLoadingMoreMovies && <span className="button-loader" aria-hidden="true" />}
+                {isLoadingMoreMovies ? 'Loading next 20…' : 'Load next 20'}
+              </button>
+            </div>
           )}
         </section>
 

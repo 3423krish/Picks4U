@@ -1,13 +1,95 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { imageAssets } from '../config/imageAssets.js'
 import MovieArtwork from './MovieArtwork.jsx'
 
 function SearchIcon() {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true">
-      <circle cx="10.8" cy="10.8" r="6.8" />
-      <path d="m16 16 4.5 4.5" />
+      <path
+        d="M12 3.5l1.9 5.6L19.5 11l-5.6 1.9L12 18.5l-1.9-5.6L4.5 11l5.6-1.9L12 3.5Z"
+        strokeLinejoin="round"
+      />
+      <path d="M18.5 3.5v3M17 5h3" strokeLinecap="round" />
     </svg>
+  )
+}
+
+const SEARCH_FIELD_OPTIONS = [
+  { value: 'all', label: 'All (Title, Cast & Director)' },
+  { value: 'title', label: 'Title' },
+  { value: 'cast', label: 'Cast' },
+  { value: 'director', label: 'Director' },
+]
+
+export function SearchScopeMenu({ searchField, onChange }) {
+  const [open, setOpen] = useState(false)
+  const wrapperRef = useRef(null)
+  const triggerRef = useRef(null)
+  const menuId = useId()
+
+  useEffect(() => {
+    if (!open) return undefined
+
+    function closeOnOutsideClick(event) {
+      if (!wrapperRef.current?.contains(event.target)) setOpen(false)
+    }
+
+    function closeOnEscape(event) {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setOpen(false)
+        triggerRef.current?.focus()
+      }
+    }
+
+    document.addEventListener('pointerdown', closeOnOutsideClick)
+    document.addEventListener('keydown', closeOnEscape)
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutsideClick)
+      document.removeEventListener('keydown', closeOnEscape)
+    }
+  }, [open])
+
+  const activeOption = SEARCH_FIELD_OPTIONS.find((option) => option.value === searchField)
+
+  return (
+    <div className="search-scope" ref={wrapperRef}>
+      <button
+        ref={triggerRef}
+        className="search-scope__trigger"
+        type="button"
+        aria-label={`Search scope: ${activeOption?.label || 'All'}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={open ? menuId : undefined}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <SearchIcon />
+        <svg className="search-scope__chevron" viewBox="0 0 12 12" aria-hidden="true">
+          <path d="m2 4 4 4 4-4" />
+        </svg>
+      </button>
+      {open && (
+        <div className="search-scope__menu" id={menuId} role="menu" aria-label="Search scope">
+          {SEARCH_FIELD_OPTIONS.map((option) => (
+            <button
+              key={option.value}
+              className="search-scope__option"
+              type="button"
+              role="menuitemradio"
+              aria-checked={searchField === option.value}
+              onClick={() => {
+                onChange(option.value)
+                setOpen(false)
+                triggerRef.current?.focus()
+              }}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -26,13 +108,18 @@ function Navbar({
   onLibrary,
   onHome,
   displayName,
+  searchField,
+  onSearchFieldChange,
 }) {
   const [focused, setFocused] = useState(false)
   const [activeIndex, setActiveIndex] = useState(-1)
   const [dismissed, setDismissed] = useState(false)
   const [hiddenOnScroll, setHiddenOnScroll] = useState(false)
   const wrapperRef = useRef(null)
+  const accountMenuRef = useRef(null)
+  const accountTriggerRef = useRef(null)
   const previousScrollYRef = useRef(0)
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false)
   const queryText = query.trim()
   const visibleSuggestions = suggestions.slice(0, 12)
   const expanded = focused && !dismissed && queryText.length > 0
@@ -41,6 +128,7 @@ function Navbar({
   const mobileDisplayName = fullDisplayName.length > 5
     ? `${fullDisplayName.slice(0, 5)}…`
     : fullDisplayName
+  const searchPlaceholder = searchField === 'all' ? 'Search movies' : `Search by ${searchField}...`
 
   useEffect(() => {
     if (!focused) return undefined
@@ -50,6 +138,29 @@ function Navbar({
     document.addEventListener('pointerdown', closeOnOutsideClick)
     return () => document.removeEventListener('pointerdown', closeOnOutsideClick)
   }, [focused])
+
+  useEffect(() => {
+    if (!accountMenuOpen) return undefined
+
+    function closeOnOutsideClick(event) {
+      if (!accountMenuRef.current?.contains(event.target)) setAccountMenuOpen(false)
+    }
+
+    function closeOnEscape(event) {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setAccountMenuOpen(false)
+        accountTriggerRef.current?.focus()
+      }
+    }
+
+    document.addEventListener('pointerdown', closeOnOutsideClick)
+    document.addEventListener('keydown', closeOnEscape)
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutsideClick)
+      document.removeEventListener('keydown', closeOnEscape)
+    }
+  }, [accountMenuOpen])
 
   useEffect(() => {
     previousScrollYRef.current = window.scrollY
@@ -125,7 +236,7 @@ function Navbar({
       <nav className="nav-wrap" aria-label="Main navigation">
         <a className="brand" href="#home" aria-label="Picks4U home" onClick={goHome}>
           <img className="brand-mark" src={imageAssets.logo} alt="" aria-hidden="true" />
-          <span>Picks4U</span>
+          <span className="brand-name">Picks4U</span>
         </a>
         <div className="nav-search-wrap" ref={wrapperRef}>
           <form
@@ -136,17 +247,17 @@ function Navbar({
               submitSearch()
             }}
           >
-            <SearchIcon />
+            <SearchScopeMenu searchField={searchField} onChange={onSearchFieldChange} />
             <input
               ref={inputRef}
               type="search"
               role="combobox"
-              aria-label="Search movies"
+              aria-label={searchField === 'all' ? 'Search titles, cast, and directors' : `Search by ${searchField}`}
               aria-autocomplete="list"
               aria-expanded={expanded}
               aria-controls={listId}
               aria-activedescendant={activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined}
-              placeholder="Search movies"
+              placeholder={searchPlaceholder}
               value={query}
               onFocus={() => setFocused(true)}
               onChange={(event) => {
@@ -247,13 +358,35 @@ function Navbar({
               <button className="button button--outline nav-library" type="button" onClick={onLibrary}>
                 My Library
               </button>
-              <span className="nav-user-name" title={fullDisplayName}>
-                <span className="nav-user-name__desktop">{fullDisplayName}</span>
-                <span className="nav-user-name__mobile">{mobileDisplayName}</span>
-              </span>
-              <button className="button button--outline nav-sign-in" type="button" title={fullDisplayName} onClick={onSignOut}>
-                Sign Out
-              </button>
+              <div className="nav-account" ref={accountMenuRef}>
+                <button
+                  ref={accountTriggerRef}
+                  className="nav-user-name"
+                  type="button"
+                  title={fullDisplayName}
+                  aria-haspopup="menu"
+                  aria-expanded={accountMenuOpen}
+                  aria-controls={accountMenuOpen ? 'account-menu' : undefined}
+                  onClick={() => setAccountMenuOpen((current) => !current)}
+                >
+                  <span className="nav-user-name__desktop">{fullDisplayName}</span>
+                  <span className="nav-user-name__mobile">{mobileDisplayName}</span>
+                </button>
+                {accountMenuOpen && (
+                  <div className="nav-account-menu" id="account-menu" role="menu" aria-label="Account">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setAccountMenuOpen(false)
+                        onSignOut()
+                      }}
+                    >
+                      Sign out
+                    </button>
+                  </div>
+                )}
+              </div>
             </>
           ) : (
             <button className="button button--primary nav-sign-in" type="button" onClick={onSignIn}>

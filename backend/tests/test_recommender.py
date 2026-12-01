@@ -84,6 +84,67 @@ class RecommenderIntegrationTests(unittest.TestCase):
         self.assertEqual(details.json["movie_id"], movie_id)
         self.assertIn("overview", details.json)
 
+    def test_api_movie_search_paginates_without_duplicates(self):
+        first = self.client.get("/api/movies?q=a&limit=2")
+        second = self.client.get("/api/movies?q=a&limit=2&offset=2")
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(first.json["movies"], first.json["results"])
+        self.assertEqual(first.json["next_offset"], 2)
+        self.assertTrue(first.json["has_more"])
+        first_ids = {movie["movie_id"] for movie in first.json["movies"]}
+        second_ids = {movie["movie_id"] for movie in second.json["movies"]}
+        self.assertFalse(first_ids & second_ids)
+
+        for offset in ("-1", "invalid"):
+            with self.subTest(offset=offset):
+                response = self.client.get(f"/api/movies/search?q=a&offset={offset}")
+                self.assertEqual(response.status_code, 400)
+
+    def test_api_movie_search_filters_by_cast_and_director(self):
+        def find_unique_person(column):
+            frequency = {}
+            for names in self.recommender.m[column]:
+                for name in set(names):
+                    frequency[name] = frequency.get(name, 0) + 1
+            for _, row in self.recommender.m.iterrows():
+                for name in row[column]:
+                    if (
+                        frequency[name] == 1
+                        and name.casefold() not in row["title"].casefold()
+                    ):
+                        return row, name
+            self.fail(f"No unique search name found in {column}.")
+
+        cast_movie, cast_name = find_unique_person("cast_display")
+        director_movie, director_name = find_unique_person("directors_list")
+
+        cast_response = self.client.get(
+            "/api/movies",
+            query_string={"q": cast_name, "field": "cast"},
+        )
+        director_response = self.client.get(
+            "/api/movies",
+            query_string={"q": director_name, "field": "director"},
+        )
+        title_response = self.client.get(
+            "/api/movies",
+            query_string={"q": cast_name, "field": "title"},
+        )
+
+        self.assertIn(cast_movie["movie_id"], {
+            movie["movie_id"] for movie in cast_response.json["movies"]
+        })
+        self.assertIn(director_movie["movie_id"], {
+            movie["movie_id"] for movie in director_response.json["movies"]
+        })
+        self.assertNotIn(cast_movie["movie_id"], {
+            movie["movie_id"] for movie in title_response.json["movies"]
+        })
+        invalid_field = self.client.get("/api/movies?q=film&field=genre")
+        self.assertEqual(invalid_field.status_code, 400)
+
     def test_api_recommendations_are_rate_limited(self):
         with patch.dict(os.environ, {"RATE_LIMIT_RECOMMEND_PER_HOUR": "1"}):
             client = create_app(

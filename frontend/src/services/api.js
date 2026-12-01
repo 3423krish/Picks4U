@@ -79,11 +79,31 @@ async function request(path, options = {}) {
   return payload
 }
 
-export async function searchMovies(query, limit = 20, signal) {
-  const params = new URLSearchParams({ q: query, limit: String(limit) })
-  const payload = await request(`/movies/search?${params}`, { signal })
-  if (!Array.isArray(payload.results)) throw new Error('Search results were not in the expected format.')
-  return payload.results
+export async function searchMovies(query, limit = 20, offset = 0, field = 'all', signal) {
+  if (typeof offset !== 'number') {
+    const previousSignal = offset
+    offset = Number.isInteger(field) ? field : 0
+    field = typeof signal === 'string' ? signal : 'all'
+    signal = previousSignal
+  } else if (typeof field !== 'string') {
+    const previousSignal = field
+    field = typeof signal === 'string' ? signal : 'all'
+    signal = previousSignal
+  }
+  const params = new URLSearchParams({
+    q: query,
+    limit: String(limit),
+    offset: String(offset),
+    field,
+  })
+  const payload = await request(`/movies?${params}`, { signal })
+  const movies = Array.isArray(payload.movies) ? payload.movies : payload.results
+  if (!Array.isArray(movies)) throw new Error('Search results were not in the expected format.')
+  return {
+    movies,
+    hasMore: typeof payload.has_more === 'boolean' ? payload.has_more : false,
+    nextOffset: Number.isInteger(payload.next_offset) ? payload.next_offset : offset + movies.length,
+  }
 }
 
 export async function getMovieDetails(movieId, signal) {

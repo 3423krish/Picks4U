@@ -109,26 +109,79 @@ def _resolve_artworks_fast(movie_rows, tmdb_service):
     return artworks
 
 
-def _fts5_search_uids(db_path, query, limit):
-    """Query SQLite FTS5 for matching uids ordered by exact match and votes."""
+def _fts5_search_uids(db_path, query, limit, offset=0, field="all"):
+    """Query SQLite FTS5 with scoped, paginated results in stable order."""
     tokens = [tok for tok in re.findall(r"\w+", query) if tok]
     if not tokens:
         return None
     fts_expr = " ".join(f'"{tok}"*' for tok in tokens)
+    if field == "title":
+        fts_expr = f"(title : ({fts_expr}) OR original_title : ({fts_expr}))"
+    elif field == "cast":
+        fts_expr = f"cast_top10 : ({fts_expr})"
+    elif field == "director":
+        fts_expr = f"director : ({fts_expr})"
     sql = """
         SELECT m.uid
         FROM movies_fts f
         JOIN movies m ON m.uid = f.rowid
         WHERE movies_fts MATCH ?
-        ORDER BY (LOWER(m.title) = LOWER(?)) DESC, m.votes DESC
-        LIMIT ?
+        ORDER BY (LOWER(m.title) = LOWER(?)) DESC, m.votes DESC, m.movie_id ASC
+        LIMIT ? OFFSET ?
     """
     try:
         with sqlite3.connect(str(db_path)) as conn:
-            rows = conn.execute(sql, (fts_expr, query, limit)).fetchall()
+            rows = conn.execute(sql, (fts_expr, query, limit, offset)).fetchall()
         return [int(r[0]) for r in rows]
     except sqlite3.Error:
         return None
+
+
+def _movie_search_mask(catalogue, query, field):
+    query_folded = query.casefold()
+
+    def contains_text(column):
+        if column not in catalogue.columns:
+            return pd.Series(False, index=catalogue.index)
+        return catalogue[column].fillna("").astype(str).str.contains(
+            query,
+            case=False,
+            regex=False,
+        )
+
+    def contains_person(column):
+        if column not in catalogue.columns:
+            return pd.Series(False, index=catalogue.index)
+
+        def matches(value):
+            names = value if isinstance(value, (list, tuple, set)) else [value]
+            return any(query_folded in str(name).casefold() for name in names if name)
+
+        return catalogue[column].map(matches)
+
+    selected_masks = []
+    if field in {"all", "title"}:
+        selected_masks.extend([
+            contains_text("title"),
+            contains_text("original_title"),
+        ])
+    if field in {"all", "cast"}:
+        selected_masks.extend([
+            contains_person("cast_display"),
+            contains_text("cast_recommender"),
+            contains_text("cast_top10"),
+        ])
+    if field in {"all", "director"}:
+        selected_masks.extend([
+            contains_person("directors_list"),
+            contains_text("directors_recommender"),
+            contains_text("director"),
+            contains_text("directors"),
+        ])
+    matches = pd.Series(False, index=catalogue.index)
+    for mask in selected_masks:
+        matches |= mask
+    return matches
 
 
 def _error(message, status):
@@ -226,6 +279,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         results.sort(key=lambda item: (-item["movies"], item["name"].casefold()))
         return jsonify({"count": len(results), "languages": results})
 
+    @app.route("/api/movies", methods=["GET"])
     @app.route("/api/movies/search", methods=["GET"])
     def search_movies():
         query = request.args.get("q", "").strip()
@@ -234,6 +288,10 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         if len(query) > 100:
             return _error("Search query must be 100 characters or fewer.", 400)
 
+        field = request.args.get("field", "all").strip().casefold()
+        if field not in {"all", "title", "cast", "director"}:
+            return _error("'field' must be one of: all, title, cast, director.", 400)
+
         try:
             limit = int(request.args.get("limit", "20"))
         except ValueError:
@@ -241,30 +299,41 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         if not 1 <= limit <= 50:
             return _error("Query parameter 'limit' must be between 1 and 50.", 400)
 
+        try:
+            offset = int(request.args.get("offset", "0"))
+        except ValueError:
+            return _error("Query parameter 'offset' must be a non-negative integer.", 400)
+        if offset < 0:
+            return _error("Query parameter 'offset' must be a non-negative integer.", 400)
+
         catalogue = current_app.config["MOVIE_RECOMMENDER"].m
         db_path = current_app.config.get("MOVIE_DB_PATH")
         movie_rows = None
 
         if db_path is not None and db_path.is_file():
-            uids = _fts5_search_uids(db_path, query, limit)
+            uids = _fts5_search_uids(db_path, query, limit + 1, offset, field)
             if uids:
                 valid_uids = [u for u in uids if 0 <= u < len(catalogue)]
                 movie_rows = [catalogue.iloc[u] for u in valid_uids]
+            elif uids == [] and offset > 0:
+                first_page_uids = _fts5_search_uids(db_path, query, 1, 0, field)
+                if first_page_uids:
+                    movie_rows = []
 
         if movie_rows is None:
-            matching = catalogue.loc[
-                catalogue["title"].fillna("").str.contains(query, case=False, regex=False)
-            ].copy()
+            matching = catalogue.loc[_movie_search_mask(catalogue, query, field)].copy()
             matching["_exact_title"] = (
                 matching["title"].fillna("").str.casefold() == query.casefold()
             )
             matching = matching.sort_values(
-                ["_exact_title", "votes"],
-                ascending=[False, False],
+                ["_exact_title", "votes", "movie_id"],
+                ascending=[False, False, True],
                 na_position="last",
-            ).head(limit)
+            ).iloc[offset:offset + limit + 1]
             movie_rows = [movie for _, movie in matching.iterrows()]
 
+        has_more = len(movie_rows) > limit
+        movie_rows = movie_rows[:limit]
         artwork = _resolve_artworks_fast(movie_rows, current_app.config["TMDB_SERVICE"])
 
         results = []
@@ -278,7 +347,13 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                     "poster_url",
                 ]
             })
-        return jsonify({"count": len(results), "results": results})
+        return jsonify({
+            "count": len(results),
+            "results": results,
+            "movies": results,
+            "has_more": has_more,
+            "next_offset": offset + len(results),
+        })
 
     @app.route("/api/movie/<movie_id>", methods=["GET"])
     def get_movie(movie_id):
