@@ -200,7 +200,12 @@ def _format_email(record):
         record["note"] or "-",
     ]
     if record["tmdb_id"]:
-        lines += ["", "To add it:", f"  python -m scripts.add_movie --tmdb-id {record['tmdb_id']}"]
+        lines += [
+            "",
+            "To add it:",
+            f"  .\\.venv\\Scripts\\python.exe -m scripts.add_movie --tmdb-id {record['tmdb_id']}",
+            "  .\\.venv\\Scripts\\python.exe -m scripts.build_database",
+        ]
     return "\n".join(lines)
 
 

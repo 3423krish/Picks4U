@@ -1,19 +1,9 @@
-import json
 import os
 import threading
 import time
-from datetime import datetime, timezone
-from pathlib import Path
 from urllib.parse import urlsplit
 
 import bcrypt
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ADMIN_LINK_PATH = (
-    PROJECT_ROOT / "movie_project" / "data" / "user_added" / "admin_link.json"
-)
-_ADMIN_LINK_LOCK = threading.Lock()
-
 
 def _strip_env_quotes(value):
     if not isinstance(value, str):
@@ -97,47 +87,3 @@ def validate_admin_link_url(url):
     if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.hostname is None:
         raise ValueError("Base URL must start with http:// or https://.")
     return url
-
-
-def resolve_admin_link_path():
-    configured = _strip_env_quotes(os.getenv("ADMIN_LINK_PATH", "")).strip()
-    if configured:
-        path = Path(configured).expanduser()
-        return path if path.is_absolute() else PROJECT_ROOT / path
-    return DEFAULT_ADMIN_LINK_PATH
-
-
-def load_admin_link(path=None):
-    link_path = Path(path) if path is not None else resolve_admin_link_path()
-    with _ADMIN_LINK_LOCK:
-        try:
-            with link_path.open("r", encoding="utf-8") as file:
-                data = json.load(file)
-            if not isinstance(data, dict):
-                return {"url": "", "updated_at": None}
-            return {
-                "url": data.get("url", "") if isinstance(data.get("url", ""), str) else "",
-                "updated_at": data.get("updated_at"),
-            }
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
-            return {"url": "", "updated_at": None}
-
-
-def save_admin_link(url, path=None):
-    cleaned_url = validate_admin_link_url(url)
-    link_path = Path(path) if path is not None else resolve_admin_link_path()
-    record = {
-        "url": cleaned_url,
-        "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-    }
-    with _ADMIN_LINK_LOCK:
-        link_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = link_path.with_name(f".{link_path.name}.{threading.get_ident()}.tmp")
-        try:
-            with temporary_path.open("w", encoding="utf-8") as file:
-                json.dump(record, file, ensure_ascii=False)
-            os.replace(str(temporary_path), str(link_path))
-        finally:
-            if temporary_path.exists():
-                temporary_path.unlink()
-    return record

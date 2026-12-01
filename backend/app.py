@@ -18,10 +18,10 @@ from .suggestions import (
     validate_suggestion,
 )
 from .tmdb_service import TMDBService, TMDBServiceError, normalize_tmdb_id, tmdb_image_url
+from .soundtrack_service import SoundtrackService, SoundtrackServiceError
 from .admin_link import (
     PasswordRateLimiter,
-    load_admin_link,
-    save_admin_link,
+    validate_admin_link_url,
     verify_admin_password,
 )
 
@@ -135,7 +135,7 @@ def _error(message, status):
     return jsonify({"error": message}), status
 
 
-def create_app(recommender=None, tmdb_service=None, suggestions_log=None):
+def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundtrack_service=None):
     """Create the API and initialize the engine once for this app instance."""
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
@@ -145,6 +145,11 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None):
     app.config["TMDB_SERVICE"] = tmdb_service if tmdb_service is not None else TMDBService()
     app.config["SUGGESTIONS_LOG"] = suggestions_log
     app.config["MOVIE_DB_PATH"] = resolve_db_path() if recommender is None else None
+    app.config["SOUNDTRACK_SERVICE"] = (
+        soundtrack_service
+        if soundtrack_service is not None
+        else SoundtrackService(resolve_db_path())
+    )
     suggestion_limiter = RateLimiter(
         limit=_rate_limit_from_env("RATE_LIMIT_SUGGESTIONS_PER_HOUR", 5),
         window=3600,
@@ -174,11 +179,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None):
 
     @app.route("/api/admin/link", methods=["GET"])
     def get_admin_link():
-        try:
-            return jsonify(load_admin_link())
-        except OSError:
-            LOGGER.exception("Could not read the admin link.")
-            return _error("The admin link could not be loaded.", 503)
+        return jsonify({"url": ""})
 
     @app.route("/api/admin/link", methods=["POST"])
     def update_admin_link():
@@ -203,13 +204,10 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None):
         if not isinstance(url, str):
             return _error("Base URL must be text.", 400)
         try:
-            record = save_admin_link(url)
+            validated_url = validate_admin_link_url(url)
         except ValueError as error:
             return _error(str(error), 400)
-        except OSError:
-            LOGGER.exception("Could not save the admin link.")
-            return _error("The admin link could not be saved.", 503)
-        return jsonify(record)
+        return jsonify({"url": validated_url})
 
     @app.route("/api/languages", methods=["GET"])
     def languages():
@@ -297,6 +295,27 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None):
             year=_json_value(movie.get("year")),
         )
         return jsonify(_movie_details(movie, artwork))
+
+    @app.route("/api/movie/<movie_id>/songs", methods=["GET"])
+    def get_movie_songs(movie_id):
+        engine = current_app.config["MOVIE_RECOMMENDER"]
+        index = engine.id_to_index.get(movie_id)
+        if index is None:
+            return _error(f"Movie '{movie_id}' was not found.", 404)
+        movie = engine.m.iloc[index]
+        try:
+            songs = current_app.config["SOUNDTRACK_SERVICE"].get_movie_songs(
+                movie_id,
+                _json_value(movie.get("title")),
+                _json_value(movie.get("year")),
+            )
+        except SoundtrackServiceError as error:
+            LOGGER.warning("Could not load soundtrack for movie %s: %s", movie_id, error)
+            return _error(str(error), 503)
+        except Exception:
+            LOGGER.exception("Unexpected soundtrack error for movie %s", movie_id)
+            return _error("Could not load soundtrack right now.", 502)
+        return jsonify(songs)
 
     @app.route("/api/recommend", methods=["POST"])
     def recommend():

@@ -1,6 +1,8 @@
+import { useState } from 'react'
 import MovieArtwork from './MovieArtwork.jsx'
 import { imageUrl } from './movieImages.js'
 import MovieStatusActions from './MovieStatusActions.jsx'
+import MovieSongsModal from './MovieSongsModal.jsx'
 
 function hasValue(value) {
   if (Array.isArray(value)) return value.some((item) => hasValue(item))
@@ -9,6 +11,7 @@ function hasValue(value) {
 }
 
 function MovieDetails({ movie, customActionUrl = '' }) {
+  const [songsOpen, setSongsOpen] = useState(false)
   const backdrop = imageUrl(movie.backdrop_url, 'w1280') || imageUrl(movie.poster_url, 'w1280')
   const movieTitle = typeof movie.title === 'string' ? movie.title.trim() : ''
   const actionUrl = customActionUrl && movieTitle
@@ -44,14 +47,32 @@ function MovieDetails({ movie, customActionUrl = '' }) {
             />
           </div>
           {actionUrl && (
-            <a
-              className="details-action-button"
-              href={actionUrl}
-              target="_blank"
-              rel="noopener noreferrer"
+            <div className="details-actions">
+              <a
+                className="details-action-button"
+                href={actionUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                View action
+              </a>
+              <button
+                className="details-songs-button"
+                type="button"
+                onClick={() => setSongsOpen(true)}
+              >
+                <span aria-hidden="true">♪</span> Songs in this movie
+              </button>
+            </div>
+          )}
+          {!actionUrl && (
+            <button
+              className="details-songs-button"
+              type="button"
+              onClick={() => setSongsOpen(true)}
             >
-              View action
-            </a>
+              <span aria-hidden="true">♪</span> Songs in this movie
+            </button>
           )}
         </div>
         <div className="details-copy">
@@ -93,6 +114,7 @@ function MovieDetails({ movie, customActionUrl = '' }) {
           )}
         </div>
       </div>
+      {songsOpen && <MovieSongsModal movie={movie} onClose={() => setSongsOpen(false)} />}
     </article>
   )
 }

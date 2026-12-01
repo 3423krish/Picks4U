@@ -73,7 +73,7 @@ function App() {
   const [adminLinkOpen, setAdminLinkOpen] = useState(false)
   const [customActionUrl, setCustomActionUrl] = useState(() => {
     try {
-      return window.localStorage.getItem('picks4u:custom-action-url') || ''
+      return window.localStorage.getItem('picks4u_admin_link') || ''
     } catch {
       return ''
     }
@@ -124,38 +124,16 @@ function App() {
       .catch((error) => console.warn('Backend wake-up ping failed.', error))
   }, [])
 
-  useEffect(() => {
-    let active = true
-    fetch('/api/admin/link', { method: 'GET', cache: 'no-store' })
-      .then((response) => response.ok ? response.json() : null)
-      .then((data) => {
-        if (!active || !data) return
-        const nextUrl = typeof data.url === 'string' ? data.url : ''
-        setCustomActionUrl(nextUrl)
-        try {
-          if (nextUrl) {
-            window.localStorage.setItem('picks4u:custom-action-url', nextUrl)
-          } else {
-            window.localStorage.removeItem('picks4u:custom-action-url')
-          }
-        } catch {}
-      })
-      .catch(() => {})
-    return () => {
-      active = false
-    }
-  }, [])
-
   function handleAdminLinkSuccess(url) {
     const nextUrl = typeof url === 'string' ? url : ''
-    setCustomActionUrl(nextUrl)
     try {
       if (nextUrl) {
-        window.localStorage.setItem('picks4u:custom-action-url', nextUrl)
+        window.localStorage.setItem('picks4u_admin_link', nextUrl)
       } else {
-        window.localStorage.removeItem('picks4u:custom-action-url')
+        window.localStorage.removeItem('picks4u_admin_link')
       }
     } catch {}
+    setCustomActionUrl(nextUrl)
   }
 
   useEffect(() => {

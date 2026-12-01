@@ -913,6 +913,43 @@
   box-shadow: 0 10px 28px rgba(194, 166, 106, 0.24);
 }
 
+.details-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.details-songs-button {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border: 1px solid rgba(217, 201, 159, 0.34);
+  border-radius: 7px;
+  color: var(--gold-champagne);
+  background: rgba(7, 26, 20, 0.72);
+  box-shadow: 0 7px 20px rgba(0, 0, 0, 0.16);
+  font-size: 14px;
+  font-weight: 700;
+  text-align: center;
+  cursor: pointer;
+  transition: transform 160ms ease, border-color 160ms ease, background 160ms ease;
+}
+
+.details-songs-button:hover {
+  transform: translateY(-1px);
+  border-color: var(--border-gold);
+  background: rgba(16, 45, 34, 0.92);
+}
+
+.details-songs-button span {
+  color: var(--gold-pale);
+  font-size: 18px;
+  line-height: 1;
+}
+
 .details-copy {
   min-width: 0;
   padding: 4px 0;
@@ -1524,7 +1561,7 @@
 
 .modal-backdrop {
   position: fixed;
-  z-index: 100;
+  z-index: 1000;
   inset: 0;
   display: flex;
   align-items: center;
@@ -1545,6 +1582,150 @@
   background: rgba(16, 45, 34, 0.82);
   backdrop-filter: blur(14px);
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.34);
+}
+
+.soundtrack-modal {
+  width: min(760px, 100%);
+}
+
+.soundtrack-album {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 18px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--border-normal);
+}
+
+.soundtrack-album__art {
+  width: 82px;
+  height: 82px;
+  flex: 0 0 auto;
+  border: 1px solid var(--border-gold);
+  border-radius: 6px;
+  object-fit: cover;
+}
+
+.soundtrack-album h3 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 18px;
+}
+
+.soundtrack-album p {
+  margin: 6px 0;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.soundtrack-album a,
+.soundtrack-track__link {
+  color: var(--gold-champagne);
+  text-decoration: none;
+}
+
+.soundtrack-album a:hover,
+.soundtrack-track__link:hover {
+  color: var(--gold-pale);
+}
+
+.soundtrack-state {
+  min-height: 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.soundtrack-state p {
+  margin: 0;
+}
+
+.soundtrack-state--error,
+.soundtrack-error {
+  color: var(--status-error-text);
+}
+
+.soundtrack-error {
+  margin: 0 0 12px;
+  font-size: 14px;
+}
+
+.soundtrack-tracklist {
+  max-height: min(52vh, 480px);
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.soundtrack-track {
+  min-height: 58px;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) 48px 58px 28px;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--border-normal);
+}
+
+.soundtrack-track__number,
+.soundtrack-track__duration {
+  color: var(--text-secondary);
+  font-size: 13px;
+  text-align: center;
+}
+
+.soundtrack-track__copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.soundtrack-track__copy strong,
+.soundtrack-track__copy span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.soundtrack-track__copy strong {
+  color: var(--text-primary);
+  font-size: 14px;
+}
+
+.soundtrack-track__copy span {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.soundtrack-track__play {
+  min-height: 34px;
+  padding: 0 7px;
+  border: 1px solid var(--border-normal);
+  border-radius: 5px;
+  color: var(--gold-champagne);
+  background: transparent;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.soundtrack-track__play:hover:not(:disabled) {
+  border-color: var(--border-gold);
+  background: var(--surface-hover-alt);
+}
+
+.soundtrack-track__play:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.soundtrack-track__link {
+  font-size: 18px;
+  text-align: center;
 }
 
 .suggestion-modal__heading {
@@ -2380,6 +2561,42 @@
   .details-action-button {
     flex: 1;
     min-width: 0;
+  }
+
+  .details-actions {
+    min-width: 0;
+    flex: 1;
+    gap: 8px;
+  }
+
+  .details-actions .details-action-button,
+  .details-actions .details-songs-button {
+    width: 100%;
+    flex: 0 0 auto;
+    padding-right: 7px;
+    padding-left: 7px;
+    font-size: 12px;
+  }
+
+  .details-songs-button {
+    flex: 1;
+    min-width: 0;
+    padding-right: 7px;
+    padding-left: 7px;
+    font-size: 12px;
+  }
+
+  .soundtrack-modal {
+    padding: 22px 16px;
+  }
+
+  .soundtrack-track {
+    grid-template-columns: 22px minmax(0, 1fr) 40px 48px 22px;
+    gap: 6px;
+  }
+
+  .soundtrack-track__copy strong {
+    font-size: 13px;
   }
 
   .details-copy h2 {

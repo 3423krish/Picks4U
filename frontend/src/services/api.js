@@ -94,6 +94,20 @@ export async function getMovieDetails(movieId, signal) {
   return payload
 }
 
+export async function getMovieSongs(movieId, signal) {
+  const payload = await request(`/movie/${encodeURIComponent(movieId)}/songs`, { signal })
+  if (
+    payload.movie_id !== movieId
+    || !Array.isArray(payload.tracks)
+    || (payload.album !== null && (
+      typeof payload.album !== 'object' || Array.isArray(payload.album)
+    ))
+  ) {
+    throw new Error('The soundtrack response was not in the expected format.')
+  }
+  return payload
+}
+
 export async function getRecommendations(movieId, options) {
   const payload = await request('/recommend', {
     method: 'POST',
