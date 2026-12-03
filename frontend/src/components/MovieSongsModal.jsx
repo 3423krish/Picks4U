@@ -15,8 +15,12 @@ function formatDuration(duration) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 }
 
-function MovieSongsModal({ movie, onClose }) {
-  const [songsState, setSongsState] = useState({ status: 'loading', data: null, error: '' })
+function MovieSongsModal({ movie, initialData = null, onClose }) {
+  const [songsState, setSongsState] = useState(() => (
+    initialData?.movie_id === movie.movie_id
+      ? { status: 'success', data: initialData, error: '' }
+      : { status: 'loading', data: null, error: '' }
+  ))
   const [playingTrack, setPlayingTrack] = useState(null)
   const [previewError, setPreviewError] = useState('')
   const audioRef = useRef(null)
@@ -24,6 +28,10 @@ function MovieSongsModal({ movie, onClose }) {
   const previewTimerRef = useRef(null)
 
   useEffect(() => {
+    if (initialData?.movie_id === movie.movie_id) {
+      return undefined
+    }
+
     const controller = new AbortController()
     getMovieSongs(movie.movie_id, controller.signal)
       .then((data) => setSongsState({ status: 'success', data, error: '' }))
@@ -33,7 +41,7 @@ function MovieSongsModal({ movie, onClose }) {
         }
       })
     return () => controller.abort()
-  }, [movie.movie_id])
+  }, [movie.movie_id, initialData])
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow
@@ -82,6 +90,10 @@ function MovieSongsModal({ movie, onClose }) {
 
   const album = songsState.data?.album
   const tracks = songsState.data?.tracks || []
+  const isSeries = movie.media_type === 'tv'
+  const soundtrackLabel = isSeries ? 'SERIES SOUNDTRACK' : 'MOVIE SOUNDTRACK'
+  const songsLabel = isSeries ? 'Songs in this series' : 'Songs in this movie'
+  const mediaLabel = isSeries ? 'series' : 'movie'
 
   return createPortal(
     <div
@@ -99,8 +111,8 @@ function MovieSongsModal({ movie, onClose }) {
       >
         <div className="suggestion-modal__heading">
           <div>
-            <span className="eyebrow">MOVIE SOUNDTRACK</span>
-            <h2 id="soundtrack-title">Songs in this movie</h2>
+            <span className="eyebrow">{soundtrackLabel}</span>
+            <h2 id="soundtrack-title">{songsLabel}</h2>
           </div>
           <button className="icon-button" type="button" onClick={onClose} aria-label="Close soundtrack">
             ×
@@ -110,7 +122,7 @@ function MovieSongsModal({ movie, onClose }) {
         {songsState.status === 'loading' && (
           <div className="soundtrack-state" role="status">
             <span className="loader" aria-hidden="true" />
-            <p>Finding the movie soundtrack…</p>
+            <p>Finding the {mediaLabel} soundtrack…</p>
           </div>
         )}
         {songsState.status === 'error' && (
@@ -120,7 +132,7 @@ function MovieSongsModal({ movie, onClose }) {
         )}
         {songsState.status === 'success' && tracks.length === 0 && (
           <div className="soundtrack-state">
-            <p>No soundtrack tracks were found for this movie.</p>
+            <p>No soundtrack tracks were found for this {mediaLabel}.</p>
           </div>
         )}
         {songsState.status === 'success' && tracks.length > 0 && (

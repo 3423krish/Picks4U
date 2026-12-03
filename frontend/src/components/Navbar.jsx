@@ -110,6 +110,7 @@ function Navbar({
   displayName,
   searchField,
   onSearchFieldChange,
+  mediaType,
 }) {
   const [focused, setFocused] = useState(false)
   const [activeIndex, setActiveIndex] = useState(-1)
@@ -128,7 +129,13 @@ function Navbar({
   const mobileDisplayName = fullDisplayName.length > 5
     ? `${fullDisplayName.slice(0, 5)}…`
     : fullDisplayName
-  const searchPlaceholder = searchField === 'all' ? 'Search movies' : `Search by ${searchField}...`
+  const searchPlaceholder = searchField !== 'all'
+    ? `Search by ${searchField}...`
+    : mediaType === 'tv'
+      ? 'Search web series'
+      : mediaType === 'all'
+        ? 'Search movies and series'
+        : 'Search movies'
 
   useEffect(() => {
     if (!focused) return undefined

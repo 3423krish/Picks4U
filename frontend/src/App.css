@@ -634,6 +634,50 @@
   margin-bottom: 28px;
 }
 
+.section-heading__tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.media-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px;
+  border: 1px solid var(--border-normal);
+  border-radius: 999px;
+  background: var(--surface-card);
+}
+
+.media-switcher__option {
+  min-height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 160ms ease, background 160ms ease;
+}
+
+.media-switcher__option:hover,
+.media-switcher__option:focus-visible {
+  color: var(--gold-champagne);
+  outline: none;
+}
+
+.media-switcher__option[aria-pressed="true"] {
+  color: var(--bg-main);
+  background: var(--gold-antique);
+}
+
 .section-heading h2,
 .about-copy h2 {
   margin: 12px 0 10px;
@@ -894,6 +938,19 @@
 
 .movie-rating {
   color: var(--gold-champagne);
+  white-space: nowrap;
+}
+
+.media-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border: 1px solid var(--border-gold);
+  border-radius: 999px;
+  color: var(--gold-champagne);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.2;
   white-space: nowrap;
 }
 
@@ -1214,7 +1271,13 @@
 }
 
 .recommendation-heading {
+  align-items: center;
   margin-bottom: 21px;
+}
+
+.recommendation-heading .section-heading__tools {
+  flex-wrap: wrap;
+  gap: 12px;
 }
 
 .recommendation-controls {
@@ -2493,6 +2556,10 @@
     align-items: flex-start;
   }
 
+  .section-heading__tools {
+    justify-content: flex-start;
+  }
+
   .section-heading h2 {
     font-size: 31px;
   }
@@ -2660,6 +2727,21 @@
   .section-heading {
     flex-direction: column;
     gap: 10px;
+  }
+
+  .section-heading__tools {
+    width: 100%;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .media-switcher {
+    max-width: 100%;
+  }
+
+  .media-switcher__option {
+    padding: 0 10px;
+    font-size: 12px;
   }
 
   .result-count {

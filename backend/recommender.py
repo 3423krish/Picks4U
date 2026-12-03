@@ -65,6 +65,21 @@ def prepare_catalogue(movies_raw):
         raise ValueError("Duplicate movie_id values found. Resolve duplicates before modelling.")
 
     movies = movies_raw.copy()
+    if "media_type" not in movies.columns:
+        movies["media_type"] = "movie"
+    movies["media_type"] = (
+        movies["media_type"]
+        .fillna("movie")
+        .astype(str)
+        .str.strip()
+        .str.casefold()
+        .replace("", "movie")
+    )
+    for column in ["number_of_seasons", "number_of_episodes"]:
+        if column not in movies.columns:
+            movies[column] = np.nan
+        movies[column] = pd.to_numeric(movies[column], errors="coerce")
+
     movies["source"] = movies["source_primary"].map({
         "tmdb": "TMDB",
         "imdb_indian_csv": "Indian",
@@ -106,14 +121,14 @@ def prepare_catalogue(movies_raw):
 
     movies["title_tok"] = movies["title_clean"].apply(title_tokens)
 
-    min_votes_prior = 50
+    min_votes_prior = 300
     movies["quality"] = 0.0
     for source, group in movies.groupby("source"):
         valid_votes = group.loc[group["votes"] > 0, "votes"]
         mean_rating = group["rating"].mean()
         prior_weight = max(valid_votes.quantile(0.60), min_votes_prior) if len(valid_votes) else float(min_votes_prior)
         ratings = group["rating"].fillna(mean_rating if pd.notna(mean_rating) else 0.0)
-        votes = group["votes"].fillna(0.0)
+        votes = group["votes"].fillna(0.0).clip(lower=0.0)
         denominator = votes + prior_weight
         weighted_rating = np.where(
             denominator > 0,
@@ -122,9 +137,31 @@ def prepare_catalogue(movies_raw):
             (mean_rating if pd.notna(mean_rating) else 0.0),
             ratings,
         )
-        movies.loc[group.index, "quality"] = pd.Series(
+        rating_quality = pd.Series(
             weighted_rating, index=group.index
         ).rank(pct=True).fillna(0.0)
+        vote_confidence = votes / denominator
+        movies.loc[group.index, "quality"] = (
+            0.9 * rating_quality + 0.1 * vote_confidence
+        )
+
+    poster_paths = movies.get(
+        "poster_path", pd.Series("", index=movies.index)
+    ).fillna("").astype(str).str.strip().str.casefold()
+    overview = movies["overview"].fillna("").astype(str).str.strip().str.casefold()
+    metadata_presence = pd.DataFrame({
+        "cast": movies["cast_display"].map(bool),
+        "director": movies["directors_list"].map(bool),
+        "overview": overview.ne("") & overview.ne("nan"),
+        "keywords": movies["keywords"].map(bool),
+        "poster": ~poster_paths.isin({"", "nan", "none"}),
+    }, index=movies.index)
+    metadata_coverage = metadata_presence.mean(axis=1)
+    votes = movies["votes"].fillna(0.0).clip(lower=0.0)
+    vote_confidence = votes / (votes + min_votes_prior)
+    movies["metadata_richness"] = 0.65 + 0.35 * (
+        metadata_coverage + (1 - metadata_coverage) * vote_confidence
+    )
 
     movies["query_ok"] = movies["recsys_query_ok"].apply(parse_bool)
     movies["eligible"] = movies["recsys_candidate_default"].apply(parse_bool)
@@ -139,17 +176,19 @@ def build_feature_matrices(movies):
     def identity_analyzer(tokens):
         return tokens
 
-    vectorizers = {
-        "genres": TfidfVectorizer(analyzer=identity_analyzer),
-        "keywords": TfidfVectorizer(stop_words="english", min_df=2, sublinear_tf=True),
-        "text": TfidfVectorizer(
-            stop_words="english", ngram_range=(1, 2), min_df=2,
-            max_features=40000, sublinear_tf=True,
-        ),
-        "cast": TfidfVectorizer(analyzer=identity_analyzer),
-        "director": TfidfVectorizer(analyzer=identity_analyzer),
-        "title": TfidfVectorizer(analyzer=identity_analyzer),
-    }
+    def create_vectorizers():
+        return {
+            "genres": TfidfVectorizer(analyzer=identity_analyzer),
+            "keywords": TfidfVectorizer(stop_words="english", min_df=2, sublinear_tf=True),
+            "text": TfidfVectorizer(
+                stop_words="english", ngram_range=(1, 2), min_df=2,
+                max_features=40000, sublinear_tf=True,
+            ),
+            "cast": TfidfVectorizer(analyzer=identity_analyzer),
+            "director": TfidfVectorizer(analyzer=identity_analyzer),
+            "title": TfidfVectorizer(analyzer=identity_analyzer),
+        }
+
     feature_inputs = {
         "genres": movies["genres"].tolist(),
         "keywords": movies["keyword_text"].tolist(),
@@ -158,12 +197,95 @@ def build_feature_matrices(movies):
         "director": movies["director_tok"].tolist(),
         "title": movies["title_tok"].tolist(),
     }
-    matrices = {
-        block: vectorizers[block].fit_transform(feature_inputs[block])
-        .tocsr().astype(np.float32)
-        for block in vectorizers
-    }
+    tv_mask = movies["media_type"].eq("tv").to_numpy()
+    movie_mask = ~tv_mask
+    if not movie_mask.any():
+        movie_mask = np.ones(len(movies), dtype=bool)
+        tv_mask = np.zeros(len(movies), dtype=bool)
+
+    movie_vectorizers = create_vectorizers()
+    tv_vectorizers = create_vectorizers()
+    vectorizers = {}
+    matrices = {}
+    for block, movie_vectorizer in movie_vectorizers.items():
+        movie_inputs = [
+            value for value, is_movie in zip(feature_inputs[block], movie_mask)
+            if is_movie
+        ]
+        movie_vectorizer.fit(movie_inputs)
+        movie_matrix = movie_vectorizer.transform(feature_inputs[block]).tocsr()
+        tv_vectorizer = tv_vectorizers[block] if tv_mask.any() else None
+        extra_columns = []
+        if tv_vectorizer is not None:
+            tv_inputs = [
+                value for value, is_tv in zip(feature_inputs[block], tv_mask)
+                if is_tv
+            ]
+            tv_vectorizer.fit(tv_inputs)
+            extra_tokens = [
+                token for token in tv_vectorizer.vocabulary_
+                if token not in movie_vectorizer.vocabulary_
+            ]
+            extra_columns = [
+                tv_vectorizer.vocabulary_[token] for token in extra_tokens
+            ]
+
+        if tv_vectorizer is not None and extra_columns:
+            tv_rows = np.flatnonzero(tv_mask)
+            tv_only = tv_vectorizer.transform([
+                feature_inputs[block][index] for index in tv_rows
+            ])[:, extra_columns].tocoo()
+            extra_matrix = sparse.csr_matrix(
+                (
+                    tv_only.data,
+                    (tv_rows[tv_only.row], tv_only.col),
+                ),
+                shape=(len(movies), len(extra_columns)),
+                dtype=np.float32,
+            )
+            matrix = sparse.hstack(
+                [movie_matrix, extra_matrix], format="csr"
+            )
+            tv_norms = np.sqrt(
+                np.asarray(matrix[tv_rows].multiply(matrix[tv_rows]).sum(axis=1)).ravel()
+            )
+            row_scales = np.ones(len(movies), dtype=np.float32)
+            row_scales[tv_rows] = np.divide(
+                1.0,
+                tv_norms,
+                out=np.ones_like(tv_norms, dtype=np.float32),
+                where=tv_norms > 0,
+            )
+            matrix = sparse.diags(row_scales, format="csr") @ matrix
+            vectorizers[block] = MediaAwareVectorizer(
+                movie_vectorizer, tv_vectorizer, extra_columns, extra_tokens
+            )
+        else:
+            matrix = movie_matrix
+            vectorizers[block] = movie_vectorizer
+        matrices[block] = matrix.tocsr().astype(np.float32)
+
     return vectorizers, matrices
+
+
+class MediaAwareVectorizer:
+    def __init__(self, movie_vectorizer, tv_vectorizer, extra_columns, extra_tokens):
+        self.movie_vectorizer = movie_vectorizer
+        self.tv_vectorizer = tv_vectorizer
+        self.extra_columns = extra_columns
+        self.vocabulary_ = dict(movie_vectorizer.vocabulary_)
+        offset = len(self.vocabulary_)
+        self.vocabulary_.update({
+            token: offset + index for index, token in enumerate(extra_tokens)
+        })
+
+    def transform(self, values):
+        movie_features = self.movie_vectorizer.transform(values)
+        tv_features = self.tv_vectorizer.transform(values)[:, self.extra_columns]
+        combined = sparse.hstack(
+            [movie_features, tv_features], format="csr"
+        )
+        return normalize(combined).tocsr()
 
 
 DEFAULT_WEIGHTS = {"genres": 3.0, "keywords": 2.0, "text": 1.5, "cast": 1.5, "director": 1.0, "title": 0.5, "year": 0.75}
@@ -184,6 +306,7 @@ class MovieRecommender:
         self.N        = len(self.m)
         self.year     = self.m.year.to_numpy(float)
         self.quality  = self.m.quality.to_numpy(float)
+        self.metadata_richness = self.m.metadata_richness.to_numpy(float)
         self.eligible = self.m.eligible.to_numpy(bool)
         # Track which movies have usable data in each feature block
         self.block_available = {
@@ -424,6 +547,9 @@ class MovieRecommender:
         if quality_weight:
             score = score + quality_weight * self.quality
 
+        # Keep sparse records from ranking highly on a single normalized block.
+        score *= self.metadata_richness
+
         excl = self.keys[qi] if qi is not None else None
 
         if lang_balance and len(targets) > 1:
@@ -484,28 +610,49 @@ class MovieRecommender:
 
     # ---------------------------------------------------------------- public API
     def recommend(self, title, n=10, year=None, language=None, language_mode="balanced", quality_weight=0.1,
-                  diversify=False, weights=None, source_language=None, verbose=True):
+                  diversify=False, weights=None, source_language=None, verbose=True,
+                  media_type="same"):
         # title: query movie.  language: target language of the results (default: language of the query movie).
         qi = self.find_movie(title, year, source_language)
+        if media_type not in {"same", "movie", "tv", "all"}:
+            raise ValueError("'media_type' must be one of: same, movie, tv, all.")
+        if media_type == "same":
+            media_type = self.m.media_type.iloc[qi]
+        media_mask = (
+            None
+            if media_type == "all"
+            else self.m.media_type.eq(media_type).to_numpy()
+        )
         return self._recommend_from_index(
-            qi, n, language, language_mode, quality_weight, diversify, weights, verbose
+            qi, n, language, language_mode, quality_weight, diversify, weights, verbose,
+            media_mask=media_mask,
         )
 
     def recommend_by_movie_id(self, movie_id, n=10, language=None, language_mode="balanced",
                               quality_weight=0.1, diversify=False, weights=None, verbose=True,
-                              languages=None, lang_balance=False):
+                              languages=None, lang_balance=False, media_type="same"):
         """Recommend from an exact catalogue ID, avoiding ambiguous title lookups."""
         try:
             qi = self.id_to_index[movie_id]
         except KeyError:
             raise KeyError(f"Movie ID '{movie_id}' not found.") from None
+        if media_type not in {"same", "movie", "tv", "all"}:
+            raise ValueError("'media_type' must be one of: same, movie, tv, all.")
+        if media_type == "same":
+            media_type = self.m.media_type.iloc[qi]
+        media_mask = (
+            None
+            if media_type == "all"
+            else self.m.media_type.eq(media_type).to_numpy()
+        )
         return self._recommend_from_index(
             qi, n, language, language_mode, quality_weight, diversify, weights, verbose,
-            languages=languages, lang_balance=lang_balance,
+            languages=languages, lang_balance=lang_balance, media_mask=media_mask,
         )
 
     def _recommend_from_index(self, qi, n, language, language_mode, quality_weight,
-                              diversify, weights, verbose, languages=None, lang_balance=False):
+                              diversify, weights, verbose, languages=None, lang_balance=False,
+                              media_mask=None):
         if isinstance(language_mode, str):
             bonus, strict = LANGUAGE_MODES[language_mode], language_mode == "strict"
         else:
@@ -530,7 +677,8 @@ class MovieRecommender:
                   f"   |  language_mode={language_mode}" + (f", target={target}" if target else ""))
         idx, sc = self.rank(
             self.query_sims(qi), qi, n, weights, target, bonus, strict,
-            quality_weight, diversify, lang_balance=lang_balance,
+            quality_weight, diversify, extra_mask=media_mask,
+            lang_balance=lang_balance,
         )
         return self._present(idx, sc, lambda j: self._why_movie(qi, j))
 

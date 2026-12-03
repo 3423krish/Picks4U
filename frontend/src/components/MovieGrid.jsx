@@ -5,7 +5,15 @@ function MovieGrid({ movies, onSelect, variant = 'search' }) {
     <div className={`movie-grid ${variant === 'recommendation' ? 'movie-grid--recommendations' : ''}`}>
       {movies.map((movie) => {
         const id = movie.movie_id ?? movie.Movie_ID
-        return <MovieCard key={id} movie={movie} variant={variant} onSelect={() => onSelect(id)} />
+        const mediaType = movie.media_type ?? movie.Media_Type ?? 'movie'
+        return (
+          <MovieCard
+            key={id}
+            movie={movie}
+            variant={variant}
+            onSelect={() => onSelect(id, mediaType)}
+          />
+        )
       })}
     </div>
   )

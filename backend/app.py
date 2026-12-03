@@ -49,7 +49,15 @@ def _json_value(value):
 def _movie_details(movie, artwork=None):
     artwork = artwork or {}
     tmdb_id = normalize_tmdb_id(_json_value(movie.get("tmdb_id")))
-    poster_path = artwork.get("poster_path") or _json_value(movie.get("poster_path"))
+    media_type = _json_value(movie.get("media_type")) or "movie"
+    stored_poster_path = _json_value(movie.get("poster_path"))
+    stored_poster_url = tmdb_image_url(stored_poster_path, "w500")
+    prefer_stored_tv_poster = media_type == "tv" and stored_poster_url is not None
+    poster_path = (
+        stored_poster_path
+        if prefer_stored_tv_poster
+        else artwork.get("poster_path") or stored_poster_path
+    )
     backdrop_path = artwork.get("backdrop_path") or _json_value(movie.get("backdrop_path"))
     csv_poster_url = _json_value(movie.get("poster_url"))
     return {
@@ -58,9 +66,12 @@ def _movie_details(movie, artwork=None):
         "imdb_id": _json_value(movie.get("imdb_id")),
         "title": _json_value(movie.get("title")),
         "original_title": _json_value(movie.get("original_title")),
+        "media_type": media_type,
         "year": _json_value(movie.get("year")),
         "release_date": _json_value(movie.get("release_date")),
         "runtime": _json_value(movie.get("runtime")),
+        "number_of_seasons": _json_value(movie.get("number_of_seasons")),
+        "number_of_episodes": _json_value(movie.get("number_of_episodes")),
         "genres": list(movie.get("genres", [])),
         "languages": list(movie.get("languages", [])),
         "primary_language": _json_value(movie.get("primary_language")),
@@ -73,7 +84,11 @@ def _movie_details(movie, artwork=None):
         "cast": list(movie.get("cast_display", [])),
         "poster_path": poster_path,
         "backdrop_path": backdrop_path,
-        "poster_url": artwork.get("poster_url") or csv_poster_url or tmdb_image_url(poster_path, "w500"),
+        "poster_url": (
+            stored_poster_url
+            if prefer_stored_tv_poster
+            else artwork.get("poster_url") or csv_poster_url or tmdb_image_url(poster_path, "w500")
+        ),
         "backdrop_url": artwork.get("backdrop_url") or tmdb_image_url(backdrop_path, "w1280"),
         "source": _json_value(movie.get("source")),
     }
@@ -96,10 +111,18 @@ def _resolve_artworks_fast(movie_rows, tmdb_service):
             }
         else:
             missing_indices.append(idx)
-            missing_queries.append({
+            missing_query = {
                 "tmdb_id": normalize_tmdb_id(_json_value(movie.get("tmdb_id"))),
                 "imdb_id": movie.get("imdb_id"),
-            })
+                "media_type": _json_value(movie.get("media_type")) or "movie",
+            }
+            if missing_query["media_type"] == "tv":
+                missing_query.update({
+                    "title": _json_value(movie.get("title")),
+                    "original_title": _json_value(movie.get("original_title")),
+                    "year": _json_value(movie.get("year")),
+                })
+            missing_queries.append(missing_query)
 
     if missing_queries and tmdb_service is not None:
         fetched = tmdb_service.get_movie_artworks(missing_queries)
@@ -109,7 +132,7 @@ def _resolve_artworks_fast(movie_rows, tmdb_service):
     return artworks
 
 
-def _fts5_search_uids(db_path, query, limit, offset=0, field="all"):
+def _fts5_search_uids(db_path, query, limit, offset=0, field="all", media_type="all"):
     """Query SQLite FTS5 with scoped, paginated results in stable order."""
     tokens = [tok for tok in re.findall(r"\w+", query) if tok]
     if not tokens:
@@ -121,17 +144,22 @@ def _fts5_search_uids(db_path, query, limit, offset=0, field="all"):
         fts_expr = f"cast_top10 : ({fts_expr})"
     elif field == "director":
         fts_expr = f"director : ({fts_expr})"
-    sql = """
+    media_filter = "" if media_type == "all" else "AND m.media_type = ?"
+    parameters = [fts_expr]
+    if media_type != "all":
+        parameters.append(media_type)
+    parameters.extend([query, limit, offset])
+    sql = f"""
         SELECT m.uid
         FROM movies_fts f
         JOIN movies m ON m.uid = f.rowid
-        WHERE movies_fts MATCH ?
+        WHERE movies_fts MATCH ? {media_filter}
         ORDER BY (LOWER(m.title) = LOWER(?)) DESC, m.votes DESC, m.movie_id ASC
         LIMIT ? OFFSET ?
     """
     try:
         with sqlite3.connect(str(db_path)) as conn:
-            rows = conn.execute(sql, (fts_expr, query, limit, offset)).fetchall()
+            rows = conn.execute(sql, parameters).fetchall()
         return [int(r[0]) for r in rows]
     except sqlite3.Error:
         return None
@@ -288,6 +316,10 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         if len(query) > 100:
             return _error("Search query must be 100 characters or fewer.", 400)
 
+        media_type = request.args.get("media_type", "movie").strip().casefold()
+        if media_type not in {"movie", "tv", "all"}:
+            return _error("'media_type' must be one of: movie, tv, all.", 400)
+
         field = request.args.get("field", "all").strip().casefold()
         if field not in {"all", "title", "cast", "director"}:
             return _error("'field' must be one of: all, title, cast, director.", 400)
@@ -311,17 +343,31 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         movie_rows = None
 
         if db_path is not None and db_path.is_file():
-            uids = _fts5_search_uids(db_path, query, limit + 1, offset, field)
+            uids = _fts5_search_uids(
+                db_path, query, limit + 1, offset, field, media_type
+            )
             if uids:
                 valid_uids = [u for u in uids if 0 <= u < len(catalogue)]
                 movie_rows = [catalogue.iloc[u] for u in valid_uids]
             elif uids == [] and offset > 0:
-                first_page_uids = _fts5_search_uids(db_path, query, 1, 0, field)
+                first_page_uids = _fts5_search_uids(
+                    db_path, query, 1, 0, field, media_type
+                )
                 if first_page_uids:
                     movie_rows = []
 
         if movie_rows is None:
-            matching = catalogue.loc[_movie_search_mask(catalogue, query, field)].copy()
+            catalogue_media_types = catalogue.get(
+                "media_type", pd.Series("movie", index=catalogue.index)
+            ).fillna("movie").astype(str).str.casefold()
+            media_mask = (
+                catalogue_media_types.eq(media_type)
+                if media_type != "all"
+                else pd.Series(True, index=catalogue.index)
+            )
+            matching = catalogue.loc[
+                media_mask & _movie_search_mask(catalogue, query, field)
+            ].copy()
             matching["_exact_title"] = (
                 matching["title"].fillna("").str.casefold() == query.casefold()
             )
@@ -344,7 +390,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                 for key in [
                     "movie_id", "title", "year", "genres", "languages",
                     "primary_language", "rating", "overview", "poster_path", "tmdb_id",
-                    "poster_url",
+                    "poster_url", "media_type", "number_of_seasons",
                 ]
             })
         return jsonify({
@@ -355,6 +401,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
             "next_offset": offset + len(results),
         })
 
+    @app.route("/api/movies/<movie_id>", methods=["GET"])
     @app.route("/api/movie/<movie_id>", methods=["GET"])
     def get_movie(movie_id):
         engine = current_app.config["MOVIE_RECOMMENDER"]
@@ -368,6 +415,8 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
             movie.get("imdb_id"),
             title=movie.get("title"),
             year=_json_value(movie.get("year")),
+            media_type=_json_value(movie.get("media_type")) or "movie",
+            original_title=movie.get("original_title"),
         )
         return jsonify(_movie_details(movie, artwork))
 
@@ -383,6 +432,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                 movie_id,
                 _json_value(movie.get("title")),
                 _json_value(movie.get("year")),
+                media_type=_json_value(movie.get("media_type")) or "movie",
             )
         except SoundtrackServiceError as error:
             LOGGER.warning("Could not load soundtrack for movie %s: %s", movie_id, error)
@@ -393,10 +443,35 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         return jsonify(songs)
 
     @app.route("/api/recommend", methods=["POST"])
-    def recommend():
+    @app.route("/api/recommend/<movie_id>", methods=["GET"])
+    def recommend(movie_id=None):
         if not recommend_limiter.allow(request.remote_addr or "unknown"):
             return _error("Too many recommendations. Please try again later.", 429)
-        payload = request.get_json(silent=True)
+        if request.method == "GET":
+            payload = request.args.to_dict()
+            payload["movie_id"] = movie_id
+            if "languages" in request.args:
+                payload["languages"] = request.args.getlist("languages")
+            for key in ("n",):
+                if key in payload:
+                    try:
+                        payload[key] = int(payload[key])
+                    except ValueError:
+                        pass
+            if "quality_weight" in payload:
+                try:
+                    payload["quality_weight"] = float(payload["quality_weight"])
+                except ValueError:
+                    pass
+            for key in ("diversify", "language_balance"):
+                if key in payload:
+                    value = payload[key].strip().casefold()
+                    if value in {"true", "1"}:
+                        payload[key] = True
+                    elif value in {"false", "0"}:
+                        payload[key] = False
+        else:
+            payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return _error("Request body must be a JSON object.", 400)
 
@@ -408,6 +483,13 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         engine = current_app.config["MOVIE_RECOMMENDER"]
         if movie_id not in engine.id_to_index:
             return _error(f"Movie '{movie_id}' was not found.", 404)
+
+        media_type = payload.get("media_type", "same")
+        if not isinstance(media_type, str):
+            return _error("'media_type' must be one of: same, movie, tv, all.", 400)
+        media_type = media_type.strip().casefold()
+        if media_type not in {"same", "movie", "tv", "all"}:
+            return _error("'media_type' must be one of: same, movie, tv, all.", 400)
 
         n = payload.get("n", 10)
         if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 50:
@@ -487,8 +569,9 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                 verbose=False,
                 languages=languages or None,
                 lang_balance=language_balance,
+                media_type=media_type,
             )
-        except KeyError as error:
+        except (KeyError, ValueError) as error:
             return _error(str(error.args[0]), 400)
 
         results = [
@@ -502,6 +585,16 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         artwork = _resolve_artworks_fast(movie_rows, current_app.config["TMDB_SERVICE"])
         for result, movie, movie_artwork in zip(results, movie_rows, artwork):
             existing_path = _json_value(movie.get("poster_path")) if movie is not None else None
+            result["media_type"] = (
+                _json_value(movie.get("media_type")) or "movie"
+                if movie is not None
+                else "movie"
+            )
+            result["number_of_seasons"] = (
+                _json_value(movie.get("number_of_seasons"))
+                if movie is not None
+                else None
+            )
             result["poster_url"] = (
                 movie_artwork.get("poster_url")
                 or tmdb_image_url(existing_path, "w500")

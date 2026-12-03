@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from backend.app import _movie_details, create_app
+from backend.app import _movie_details, _resolve_artworks_fast, create_app
 from backend.model_loader import load_recommender
 from backend.suggestions import RateLimiter
 from backend.tmdb_service import TMDBServiceError
@@ -13,7 +13,10 @@ from backend.tmdb_service import TMDBServiceError
 class OfflineTMDBService:
     configured = False
 
-    def get_movie_artwork(self, tmdb_id=None, imdb_id=None, title=None, year=None):
+    def get_movie_artwork(
+        self, tmdb_id=None, imdb_id=None, title=None, year=None,
+        media_type="movie", original_title=None,
+    ):
         return {}
 
     def get_movie_artworks(self, movies):
@@ -41,6 +44,22 @@ class RecommenderIntegrationTests(unittest.TestCase):
         self.assertEqual(
             results["Movie_ID"].head(3).tolist(),
             ["tmdb:54138", "imdb:tt1349460", "tmdb:13475"],
+        )
+
+    def test_sparse_low_vote_romance_records_do_not_dominate(self):
+        results = self.recommender.recommend(
+            "London Paris New York",
+            year=2012,
+            verbose=False,
+        )
+
+        top_titles = results["Title"].head(5).tolist()
+        self.assertNotIn("Pehla Sitara", top_titles)
+        self.assertNotIn("Lagna Pahave Karun", top_titles)
+        self.assertNotIn("MMS Kand", top_titles)
+        self.assertTrue(
+            {"Sir", "Mere Dad Ki Maruti"}.issubset(top_titles[:3]),
+            top_titles[:3],
         )
 
     def test_strict_language_mode_with_mmr(self):
@@ -145,6 +164,135 @@ class RecommenderIntegrationTests(unittest.TestCase):
         invalid_field = self.client.get("/api/movies?q=film&field=genre")
         self.assertEqual(invalid_field.status_code, 400)
 
+    def test_api_filters_and_recommends_by_media_type(self):
+        engine = self.recommender
+        original_media_types = engine.m["media_type"].copy()
+        try:
+            engine.m["media_type"] = "movie"
+            seed_id = "tmdb:19995"
+            baseline = engine.recommend_by_movie_id(
+                seed_id,
+                n=1,
+                language_mode="ignore",
+                verbose=False,
+                media_type="all",
+            )
+            series_id = baseline.iloc[0]["Movie_ID"]
+            series_index = engine.id_to_index[series_id]
+            engine.m.loc[series_index, "media_type"] = "tv"
+            client = create_app(
+                engine,
+                tmdb_service=OfflineTMDBService(),
+            ).test_client()
+
+            series = engine.m.iloc[series_index]
+            search = client.get(
+                "/api/movies",
+                query_string={"q": series["title"], "media_type": "tv"},
+            )
+            self.assertEqual(search.status_code, 200)
+            self.assertEqual(search.json["movies"][0]["movie_id"], series_id)
+            self.assertEqual(search.json["movies"][0]["media_type"], "tv")
+            details = client.get(f"/api/movies/{series_id}")
+            self.assertEqual(details.status_code, 200)
+            self.assertEqual(details.json["media_type"], "tv")
+
+            recommendations = client.get(
+                f"/api/recommend/{seed_id}",
+                query_string={"media_type": "tv", "n": "1", "language_mode": "ignore"},
+            )
+            self.assertEqual(recommendations.status_code, 200)
+            self.assertEqual(
+                recommendations.json["recommendations"][0]["Movie_ID"],
+                series_id,
+            )
+            self.assertEqual(
+                recommendations.json["recommendations"][0]["media_type"],
+                "tv",
+            )
+
+            invalid_search = client.get("/api/movies?q=Avatar&media_type=invalid")
+            invalid_recommendation = client.post(
+                "/api/recommend",
+                json={"movie_id": seed_id, "media_type": "invalid"},
+            )
+            self.assertEqual(invalid_search.status_code, 400)
+            self.assertEqual(invalid_recommendation.status_code, 400)
+        finally:
+            engine.m["media_type"] = original_media_types
+
+    def test_tv_details_and_default_recommendations_stay_within_series(self):
+        series_id = "tv:21561"
+        details = self.client.get(f"/api/movies/{series_id}")
+        self.assertEqual(details.status_code, 200)
+        self.assertEqual(details.json["media_type"], "tv")
+        self.assertEqual(details.json["number_of_seasons"], 7.0)
+        self.assertTrue(details.json["poster_url"].startswith(
+            "https://image.tmdb.org/t/p/w500/"
+        ))
+
+        recommendations = self.client.post(
+            "/api/recommend",
+            json={
+                "movie_id": series_id,
+                "n": 3,
+                "language_mode": "ignore",
+            },
+        )
+        self.assertEqual(recommendations.status_code, 200)
+        self.assertTrue(recommendations.json["recommendations"])
+        self.assertTrue(all(
+            result["media_type"] == "tv"
+            for result in recommendations.json["recommendations"]
+        ))
+
+    def test_tv_detail_lookup_uses_tv_type_and_keeps_catalogue_poster(self):
+        class CaptureTMDBService:
+            def __init__(self):
+                self.media_type = None
+
+            def get_movie_artwork(
+                self, tmdb_id=None, imdb_id=None, title=None, year=None,
+                media_type="movie", original_title=None,
+            ):
+                self.media_type = media_type
+                return {
+                    "poster_path": "/wrong-movie-poster.jpg",
+                    "poster_url": "https://image.tmdb.org/t/p/w500/wrong-movie-poster.jpg",
+                }
+
+        service = CaptureTMDBService()
+        client = create_app(self.recommender, tmdb_service=service).test_client()
+        series_id = "tv:21561"
+        response = client.get(f"/api/movies/{series_id}")
+        source_row = self.recommender.m.iloc[self.recommender.id_to_index[series_id]]
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(service.media_type, "tv")
+        self.assertEqual(response.json["media_type"], "tv")
+        self.assertEqual(response.json["poster_path"], source_row["poster_path"])
+
+    def test_tv_soundtrack_route_passes_media_type_and_first_air_year(self):
+        class CaptureSoundtrackService:
+            def __init__(self):
+                self.lookup = None
+
+            def get_movie_songs(self, movie_id, title, year=None, media_type="movie"):
+                self.lookup = (movie_id, title, year, media_type)
+                return {"movie_id": movie_id, "album": None, "tracks": []}
+
+        service = CaptureSoundtrackService()
+        client = create_app(self.recommender, soundtrack_service=service).test_client()
+        series_id = "tv:21561"
+        source_row = self.recommender.m.iloc[self.recommender.id_to_index[series_id]]
+        response = client.get(f"/api/movie/{series_id}/songs")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            service.lookup,
+            (series_id, source_row["title"], source_row["year"], "tv"),
+        )
+
     def test_api_recommendations_are_rate_limited(self):
         with patch.dict(os.environ, {"RATE_LIMIT_RECOMMEND_PER_HOUR": "1"}):
             client = create_app(
@@ -209,8 +357,11 @@ class RecommenderIntegrationTests(unittest.TestCase):
                 self.artwork_batches = []
                 self.detail_lookups = []
 
-            def get_movie_artwork(self, tmdb_id=None, imdb_id=None, title=None, year=None):
-                self.detail_lookups.append((tmdb_id, imdb_id, title, year))
+            def get_movie_artwork(
+                self, tmdb_id=None, imdb_id=None, title=None, year=None,
+                media_type="movie", original_title=None,
+            ):
+                self.detail_lookups.append((tmdb_id, imdb_id, title, year, media_type))
                 return {
                     "poster_path": "/poster.jpg",
                     "backdrop_path": "/backdrop.jpg",
@@ -281,8 +432,11 @@ class RecommenderIntegrationTests(unittest.TestCase):
             def __init__(self):
                 self.detail_lookups = []
 
-            def get_movie_artwork(self, tmdb_id=None, imdb_id=None, title=None, year=None):
-                self.detail_lookups.append((tmdb_id, imdb_id, title, year))
+            def get_movie_artwork(
+                self, tmdb_id=None, imdb_id=None, title=None, year=None,
+                media_type="movie", original_title=None,
+            ):
+                self.detail_lookups.append((tmdb_id, imdb_id, title, year, media_type))
                 return {
                     "poster_path": "/poster.jpg",
                     "backdrop_path": "/backdrop.jpg",
@@ -297,7 +451,10 @@ class RecommenderIntegrationTests(unittest.TestCase):
         details = client.get("/api/movie/imdb:tt1442481")
         self.assertEqual(details.status_code, 200)
         self.assertEqual(details.json["title"], "#73, Shaanthi Nivaasa")
-        self.assertEqual(fake_service.detail_lookups[0][1:], ("tt1442481", "#73, Shaanthi Nivaasa", 2007))
+        self.assertEqual(
+            fake_service.detail_lookups[0][1:],
+            ("tt1442481", "#73, Shaanthi Nivaasa", 2007, "movie"),
+        )
         self.assertEqual(details.json["poster_path"], "/poster.jpg")
         self.assertEqual(details.json["backdrop_path"], "/backdrop.jpg")
         self.assertEqual(
@@ -332,6 +489,55 @@ class RecommenderIntegrationTests(unittest.TestCase):
             details["backdrop_url"],
             "https://image.tmdb.org/t/p/w1280/tmdb-backdrop.jpg",
         )
+
+    def test_tv_details_prefer_stored_tv_poster_over_lookup_artwork(self):
+        details = _movie_details(
+            {
+                "movie_id": "tv:313101",
+                "media_type": "tv",
+                "poster_path": "/1SbKjtoRKIpVQG5iYnumnfQIqhd.jpg",
+                "number_of_seasons": 1,
+            },
+            {
+                "poster_path": "/wrong-movie-poster.jpg",
+                "poster_url": "https://image.tmdb.org/t/p/w500/wrong-movie-poster.jpg",
+            },
+        )
+
+        self.assertEqual(details["media_type"], "tv")
+        self.assertEqual(details["number_of_seasons"], 1)
+        self.assertEqual(details["poster_path"], "/1SbKjtoRKIpVQG5iYnumnfQIqhd.jpg")
+        self.assertEqual(
+            details["poster_url"],
+            "https://image.tmdb.org/t/p/w500/1SbKjtoRKIpVQG5iYnumnfQIqhd.jpg",
+        )
+
+    def test_missing_tv_poster_lookup_keeps_media_type_and_title(self):
+        class CaptureTMDBService:
+            def __init__(self):
+                self.queries = []
+
+            def get_movie_artworks(self, movies):
+                self.queries.extend(movies)
+                return [{} for _movie in movies]
+
+        service = CaptureTMDBService()
+        _resolve_artworks_fast(
+            [{
+                "tmdb_id": "313101",
+                "title": "Musafir Cafe",
+                "original_title": "मुसाफ़िर कैफ़े",
+                "year": 2026,
+                "media_type": "tv",
+                "poster_path": None,
+            }],
+            service,
+        )
+
+        self.assertEqual(len(service.queries), 1)
+        self.assertEqual(service.queries[0]["media_type"], "tv")
+        self.assertEqual(service.queries[0]["title"], "Musafir Cafe")
+        self.assertEqual(service.queries[0]["year"], 2026)
         self.assertEqual(
             _movie_details({"tmdb_id": 20453.0})["tmdb_id"],
             "20453",
@@ -458,7 +664,10 @@ class RecommenderIntegrationTests(unittest.TestCase):
             def get_movie_for_suggestion(self, tmdb_id):
                 return {"tmdb_id": tmdb_id, "title": "Suggested Film"}
 
-            def get_movie_artwork(self, tmdb_id=None, imdb_id=None, title=None, year=None):
+            def get_movie_artwork(
+                self, tmdb_id=None, imdb_id=None, title=None, year=None,
+                media_type="movie", original_title=None,
+            ):
                 return {}
 
             def get_movie_artworks(self, movies):

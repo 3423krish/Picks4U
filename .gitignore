@@ -58,3 +58,4 @@ suggestions*.jsonl
 !/movie_project/data/final/picks4u.db
 !/movie_project/data/final/artifacts/
 !/movie_project/data/final/artifacts/*.npz
+movie_project/data/raw/*.jsonl

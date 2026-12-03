@@ -9,10 +9,10 @@ const LANGUAGE_MODES = [
   { value: 'strict', label: 'Only these languages' },
 ]
 
-const MOVIE_COUNTS = [
-  { value: 5, label: '5 movies' },
-  { value: 10, label: '10 movies' },
-  { value: 20, label: '20 movies' },
+const RECOMMENDATION_COUNTS = [
+  { value: 5, label: '5 recommendations' },
+  { value: 10, label: '10 recommendations' },
+  { value: 20, label: '20 recommendations' },
 ]
 
 const RECOMMENDATION_STYLES = [
@@ -22,7 +22,7 @@ const RECOMMENDATION_STYLES = [
   { value: 'cast_crew_first', label: 'Cast & crew first' },
 ]
 
-function RecommendationControls({ options, onChange, onSubmit, isLoading }) {
+function RecommendationControls({ options, onChange, onSubmit, isLoading, submitLabel }) {
   const [languages, setLanguages] = useState([])
   const [languageState, setLanguageState] = useState({ status: 'loading', error: '' })
   const [languageAttempt, setLanguageAttempt] = useState(0)
@@ -74,12 +74,12 @@ function RecommendationControls({ options, onChange, onSubmit, isLoading }) {
   return (
     <form className="recommendation-controls" onSubmit={(event) => { event.preventDefault(); onSubmit() }}>
       <div className="control-field">
-        <label id="recommendation-count-label" htmlFor="recommendation-count">Number of movies</label>
+        <label id="recommendation-count-label" htmlFor="recommendation-count">Number of recommendations</label>
         <SelectControl
           id="recommendation-count"
           labelId="recommendation-count-label"
           value={options.n}
-          options={MOVIE_COUNTS}
+          options={RECOMMENDATION_COUNTS}
           onChange={(value) => update('n', value)}
         />
       </div>
@@ -106,7 +106,7 @@ function RecommendationControls({ options, onChange, onSubmit, isLoading }) {
 
       <fieldset className="language-picker">
         <legend>Languages</legend>
-        <p className="control-help">Leave unselected to use the picked movie’s language preference.</p>
+        <p className="control-help">Leave unselected to use the picked title’s language preference.</p>
         {selectedLanguages.length > 0 && (
           <div className="selected-languages" aria-label="Selected languages">
             {selectedLanguages.map((language) => (
@@ -147,7 +147,7 @@ function RecommendationControls({ options, onChange, onSubmit, isLoading }) {
                   type="button"
                   aria-pressed={selected}
                   disabled={!selected && (tooFewMovies || limitReached)}
-                  title={tooFewMovies ? 'Fewer than 50 recommendable movies in this language.' : undefined}
+                  title={tooFewMovies ? 'Fewer than 50 recommendable titles in this language.' : undefined}
                   onClick={() => toggleLanguage(language.name)}
                 >
                   {language.name} · {language.movies.toLocaleString()}
@@ -202,7 +202,7 @@ function RecommendationControls({ options, onChange, onSubmit, isLoading }) {
         <span className="toggle-track" aria-hidden="true" />
       </label>
       <button className="button button--primary recommendation-submit" type="submit" disabled={cannotSubmit}>
-        {isLoading ? <><span className="button-loader" /> Finding matches…</> : <>Find Similar Movies <span aria-hidden="true">↗</span></>}
+        {isLoading ? <><span className="button-loader" /> Finding matches…</> : <>{submitLabel} <span aria-hidden="true">↗</span></>}
       </button>
     </form>
   )

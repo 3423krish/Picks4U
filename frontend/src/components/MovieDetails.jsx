@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import MovieArtwork from './MovieArtwork.jsx'
 import { imageUrl } from './movieImages.js'
 import MovieStatusActions from './MovieStatusActions.jsx'
 import MovieSongsModal from './MovieSongsModal.jsx'
+import { getMovieSongs } from '../services/api.js'
 
 function hasValue(value) {
   if (Array.isArray(value)) return value.some((item) => hasValue(item))
@@ -12,8 +13,39 @@ function hasValue(value) {
 
 function MovieDetails({ movie, customActionUrl = '' }) {
   const [songsOpen, setSongsOpen] = useState(false)
+  const [seriesSongsLookup, setSeriesSongsLookup] = useState(null)
   const backdrop = imageUrl(movie.backdrop_url, 'w1280') || imageUrl(movie.poster_url, 'w1280')
+  const isSeries = movie.media_type === 'tv'
+  const songsButtonLabel = isSeries ? 'Songs in this series' : 'Songs in this movie'
+  const seriesSongsStatus = seriesSongsLookup?.movieId === movie.movie_id
+    ? seriesSongsLookup.status
+    : 'checking'
+  const seriesSongsPayload = seriesSongsLookup?.movieId === movie.movie_id
+    ? seriesSongsLookup.data
+    : null
+  const showSongsButton = !isSeries || seriesSongsStatus !== 'unavailable'
+  const songsButtonDisabled = isSeries && seriesSongsStatus === 'checking'
   const movieTitle = typeof movie.title === 'string' ? movie.title.trim() : ''
+
+  useEffect(() => {
+    if (!isSeries || !movie.movie_id) return undefined
+
+    const controller = new AbortController()
+    getMovieSongs(movie.movie_id, controller.signal)
+      .then((data) => {
+        setSeriesSongsLookup({
+          movieId: movie.movie_id,
+          status: data.tracks.length > 0 ? 'available' : 'unavailable',
+          data,
+        })
+      })
+      .catch((error) => {
+        if (error.name !== 'AbortError') {
+          setSeriesSongsLookup({ movieId: movie.movie_id, status: 'error', data: null })
+        }
+      })
+    return () => controller.abort()
+  }, [isSeries, movie.movie_id])
   const actionUrl = customActionUrl && movieTitle
     ? `${customActionUrl}${movieTitle
       .split(/\s+/)
@@ -25,6 +57,7 @@ function MovieDetails({ movie, customActionUrl = '' }) {
     hasValue(movie.year) && { label: 'Year', value: movie.year },
     hasValue(movie.release_date) && { label: 'Release date', value: movie.release_date },
     hasValue(movie.runtime) && Number(movie.runtime) > 0 && { label: 'Runtime', value: `${Math.round(Number(movie.runtime))} min` },
+    isSeries && hasValue(movie.number_of_seasons) && { label: 'Seasons', value: movie.number_of_seasons },
     hasValue(movie.rating) && { label: 'Rating', value: `★ ${Number(movie.rating).toFixed(1)}` },
     hasValue(movie.votes) && Number(movie.votes) > 0 && { label: 'Votes', value: Number(movie.votes).toLocaleString() },
     hasValue(movie.primary_language) && { label: 'Primary language', value: movie.primary_language },
@@ -56,27 +89,33 @@ function MovieDetails({ movie, customActionUrl = '' }) {
               >
                 View action
               </a>
-              <button
-                className="details-songs-button"
-                type="button"
-                onClick={() => setSongsOpen(true)}
-              >
-                <span aria-hidden="true">♪</span> Songs in this movie
-              </button>
+              {showSongsButton && (
+                <button
+                  className="details-songs-button"
+                  type="button"
+                  disabled={songsButtonDisabled}
+                  aria-busy={songsButtonDisabled}
+                  onClick={() => setSongsOpen(true)}
+                >
+                  <span aria-hidden="true">♪</span> {songsButtonLabel}
+                </button>
+              )}
             </div>
           )}
-          {!actionUrl && (
+          {!actionUrl && showSongsButton && (
             <button
               className="details-songs-button"
               type="button"
+              disabled={songsButtonDisabled}
+              aria-busy={songsButtonDisabled}
               onClick={() => setSongsOpen(true)}
             >
-              <span aria-hidden="true">♪</span> Songs in this movie
+              <span aria-hidden="true">♪</span> {songsButtonLabel}
             </button>
           )}
         </div>
         <div className="details-copy">
-          <span className="eyebrow">MOVIE PROFILE</span>
+          <span className="eyebrow">{isSeries ? 'WEB SERIES PROFILE' : 'MOVIE PROFILE'}</span>
           <h2>{movie.title}</h2>
           <MovieStatusActions movie={movie} />
           {hasValue(movie.original_title) && movie.original_title !== movie.title && (
@@ -114,7 +153,14 @@ function MovieDetails({ movie, customActionUrl = '' }) {
           )}
         </div>
       </div>
-      {songsOpen && <MovieSongsModal movie={movie} onClose={() => setSongsOpen(false)} />}
+      {songsOpen && (
+        <MovieSongsModal
+          key={movie.movie_id}
+          movie={movie}
+          initialData={seriesSongsPayload}
+          onClose={() => setSongsOpen(false)}
+        />
+      )}
     </article>
   )
 }

@@ -1,8 +1,8 @@
 # Picks4U
 
-Picks4U is a movie discovery and recommendation application. The React
-single-page frontend searches a local movie catalogue, shows movie profiles,
-and lets a user generate recommendations with selectable content, language,
+Picks4U is a movie and web-series discovery and recommendation application. The React
+single-page frontend searches a local catalogue, shows title profiles, and lets a user
+generate recommendations with selectable content, language,
 quality, and diversity preferences. A Flask API loads the Python
 recommendation engine once at startup and serves both the frontend and optional
 TMDB lookups.
@@ -13,7 +13,9 @@ not supply or reorder recommendations.
 
 ## Features
 
-- Search the real model-ready catalogue and select a movie profile.
+- Search the movie and web-series catalogue with a Movies / Web Series / All switcher.
+- View movie and series profiles, including series season counts.
+- Keep recommendations within the selected title type or allow cross-type matches.
 - View available catalogue details and TMDB poster/backdrop artwork.
 - Generate similar-movie lists with selectable result count, language mode,
   recommendation preset, diversity, and quality weight.
@@ -21,8 +23,6 @@ not supply or reorder recommendations.
 - Read the recommender's `Why` explanation when returned.
 - Suggest a missing movie, optionally fill its details from TMDB, and record
   the request locally.
-- Add approved TMDB movies to a separate, small catalogue file without
-  modifying the source dataset.
 - Use the application without TMDB credentials; missing artwork falls back to
   the existing branded placeholder.
 - Use a responsive dark, forest-and-gold interface with keyboard-accessible
@@ -94,8 +94,9 @@ and [frontend/package.json](./frontend/package.json). The frontend lockfile is
 
 ## How it works
 
-1. Flask reads the model-ready CSV or gzip CSV at startup, prepares its
-   catalogue and feature matrices, and constructs one recommender.
+1. Flask loads `picks4u.db` and its row-aligned TF-IDF artifacts by default,
+   then constructs one recommender. A model-ready CSV is used as a fallback or
+   when `MOVIE_DATA_PATH` is set.
 2. The frontend calls relative `/api` paths. In development, Vite proxies them
    to `http://127.0.0.1:5000`.
 3. The recommender uses TF-IDF content features and its existing scoring,
@@ -222,12 +223,11 @@ Movie-Recommendation-System/
 │       ├── excluded/          # Excluded source rows
 │       ├── final/             # Model-ready and intermediate catalogue files
 │       ├── lookup/            # Lookup tables and compressed IMDb data
-│       ├── user_added/        # Optional approved additions, created when used
+│       ├── user_added/        # Optional local catalogue additions
 │       └── suggestions/       # Local suggestion log; ignored by Git
 ├── original_data/             # Source CSVs; ignored by Git
 ├── scripts/
 │   ├── __init__.py
-│   ├── add_movie.py           # Add approved TMDB movies separately
 │   └── make_slim_dataset.py   # Create compact CSV or gzip catalogue
 ├── Movie_Recommendation_System_Final_v2.ipynb
 └── README.md
@@ -239,10 +239,14 @@ manifest and lockfile are both under `frontend/`.
 
 ## Model-ready catalogue
 
-### Runtime catalogue
+### Runtime catalogue fallback
 
-Flask needs one of the model-ready CSV catalogues below when it starts. It
-does not run the notebook or create the catalogue itself.
+The default runtime catalogue is `movie_project/data/final/picks4u.db`, paired
+with the six matrices and `ranking_arrays.npz` under
+`movie_project/data/final/artifacts/`. Flask does not run the notebook or build
+these artifacts at startup. When the database or artifacts are unavailable,
+or `MOVIE_DATA_PATH` is set, the loader can use one of the model-ready CSV files
+below.
 
 The source model-ready file is:
 
@@ -276,6 +280,22 @@ The loader's 26 retained columns are:
 The source CSV and gzip catalogue were compared after arranging the source
 columns in loader order. All 26 retained columns match in value across all
 50,403 rows.
+
+### SQLite catalogue and recommender artifacts
+
+Run the database builder from the repository root to regenerate the database
+and aligned TF-IDF matrices:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.build_database
+```
+
+The builder merges the model catalogue, optional local additions, and
+`movie_project/data/raw/tv_series_1995_2026.csv`. The current database contains
+55,773 movies and 4,365 web series. Movie IDs and their row order remain
+unchanged; series IDs use the `tv:<tmdb_id>` form. The database search index
+and all six TF-IDF matrices use the resulting catalogue row order. Existing
+soundtrack cache entries are retained when the database is rebuilt.
 
 ### Create the compact catalogue
 
@@ -471,9 +491,10 @@ All routes are served by Flask at `http://127.0.0.1:5000` in local development.
 |---|---|---|
 | `GET` | `/api/health` | Backend, catalogue, and language health |
 | `GET` | `/api/languages` | Catalogue language names and counts |
-| `GET` | `/api/movies/search?q=<title>&limit=<n>` | Search the real local catalogue |
-| `GET` | `/api/movie/<movie_id>` | Get a selected movie's catalogue profile |
-| `POST` | `/api/recommend` | Generate recommendations for an exact catalogue movie ID |
+| `GET` | `/api/movies/search?q=<title>&media_type=<type>&limit=<n>` | Search movies, series, or both |
+| `GET` | `/api/movies/<movie_id>` | Get a selected movie or series profile |
+| `POST` | `/api/recommend` | Generate recommendations for an exact catalogue ID |
+| `GET` | `/api/recommend/<movie_id>` | Get recommendations with query-string options |
 | `GET` | `/api/tmdb/search?q=<title>` | Search TMDB for a user-submitted movie |
 | `GET` | `/api/tmdb/movie/<int:tmdb_id>` | Fetch TMDB fields used to autofill a suggestion |
 | `POST` | `/api/suggestions` | Validate and store a movie suggestion |
@@ -483,22 +504,26 @@ All routes are served by Flask at `http://127.0.0.1:5000` in local development.
 Example:
 
 ```http
-GET /api/movies/search?q=Avatar&limit=20
+GET /api/movies/search?q=Avatar&media_type=movie&limit=20
 ```
 
 Search requires a non-empty query of at most 100 characters; `limit` defaults
-to 20 and must be between 1 and 50. Use the returned `movie_id` for details
-and recommendations. It may look like `tmdb:19995` or `imdb:tt...`; do not
-substitute the separate `tmdb_id`.
+to 20 and must be between 1 and 50. `media_type` accepts `movie`, `tv`, or
+`all` and defaults to `movie`. Use the returned `movie_id` for details and
+recommendations. Movie IDs retain their existing form; web-series IDs use the
+`tv:<tmdb_id>` namespace. Do not substitute the separate `tmdb_id`.
 
 Search returns `{"count": ..., "results": [...]}`. Each result includes
 `movie_id`, `title`, `year`, `genres`, `languages`, `primary_language`,
-`rating`, `overview`, `poster_path`, `tmdb_id`, and `poster_url`.
+`rating`, `overview`, `poster_path`, `tmdb_id`, `poster_url`, and `media_type`.
+Series results also include `number_of_seasons`.
 
-`GET /api/movie/<movie_id>` returns the movie profile, including
+`GET /api/movies/<movie_id>` (also available at the legacy
+`/api/movie/<movie_id>` path) returns the selected profile, including
 `original_title`, `release_date`, `runtime`, `tagline`, `votes`, `director`,
 `directors`, `cast`, `backdrop_path`, `backdrop_url`, and `source` in addition
-to the search fields. Unavailable catalogue values may be null or empty.
+to the search fields. It also includes `media_type` and, for series,
+`number_of_seasons`. Unavailable catalogue values may be null or empty.
 Artwork URL fields are populated when supported artwork is available; missing
 images remain null and the frontend keeps its existing placeholder.
 
@@ -509,6 +534,7 @@ Example request (replace the ID with a real catalogue result):
 ```json
 {
   "movie_id": "MOVIE_ID_FROM_SEARCH",
+  "media_type": "same",
   "n": 10,
   "language_mode": "balanced",
   "languages": ["Hindi", "Tamil"],
@@ -524,6 +550,11 @@ recommender's movie fields (for example `Movie_ID`, `Title`, `Year`, `Genres`,
 `Language`, `Rating`, `Score`, and `Why`) plus `poster_url` when available.
 `Score` is not a similarity percentage. The API does not promise a
 recommendation overview.
+
+The `media_type` option accepts `same`, `movie`, `tv`, or `all` and defaults
+to `same`, matching the seed title. Use `all` to allow cross-type
+recommendations. Recommendation entries include `media_type` and
+`number_of_seasons` when available.
 
 The request must be a JSON object. The `movie_id` must exist in the local
 catalogue; the API does not look up or create recommendation candidates from
@@ -579,26 +610,6 @@ locally even when optional SMTP notification is unavailable or fails.
 TMDB search and detail lookups are limited to 60 requests per hour per
 process-local client key. These in-memory limits are not shared across
 multiple server processes.
-
-To add approved movies from TMDB, configure a token and run from the project
-root:
-
-```powershell
-.\.venv\Scripts\python.exe -m scripts.add_movie --tmdb-id 123456
-```
-
-To import all pending suggestion records that include TMDB IDs:
-
-```powershell
-.\.venv\Scripts\python.exe -m scripts.add_movie --from-suggestions
-```
-
-The script writes to `movie_project/data/user_added/movies_added.csv` by
-default, deduplicates against the existing catalogue, and does not edit the
-model-ready source. Restart Flask to rebuild the in-memory model and include
-new additions. The default `user_added/` directory is ignored by Git; only
-include approved additions in a public repository if you intend to distribute
-them and have confirmed the applicable data rights.
 
 ## Troubleshooting
 

@@ -11,6 +11,7 @@ function MovieCard({ movie, variant, onSelect }) {
   const year = isRecommendation ? movie.Year : movie.year
   const genres = isRecommendation ? movie.Genres?.split(',').map((genre) => genre.trim()).filter(Boolean) : movie.genres
   const rating = isRecommendation ? movie.Rating : movie.rating
+  const mediaType = movie.media_type ?? movie.Media_Type ?? 'movie'
 
   return (
     <article className="movie-card">
@@ -23,6 +24,7 @@ function MovieCard({ movie, variant, onSelect }) {
         <span className="movie-card__body">
           <span className="movie-card__topline">
             {valueOrNull(year) && <span>{year}</span>}
+            {mediaType === 'tv' && <span className="media-badge">Series</span>}
             {valueOrNull(rating) && Number.isFinite(Number(rating)) && (
               <span className="movie-rating"><span aria-hidden="true">★</span> {Number(rating).toFixed(1)}</span>
             )}

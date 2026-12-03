@@ -79,7 +79,7 @@ async function request(path, options = {}) {
   return payload
 }
 
-export async function searchMovies(query, limit = 20, offset = 0, field = 'all', signal) {
+export async function searchMovies(query, limit = 20, offset = 0, field = 'all', signal, mediaType = 'movie') {
   if (typeof offset !== 'number') {
     const previousSignal = offset
     offset = Number.isInteger(field) ? field : 0
@@ -95,6 +95,7 @@ export async function searchMovies(query, limit = 20, offset = 0, field = 'all',
     limit: String(limit),
     offset: String(offset),
     field,
+    media_type: mediaType,
   })
   const payload = await request(`/movies?${params}`, { signal })
   const movies = Array.isArray(payload.movies) ? payload.movies : payload.results
@@ -128,10 +129,15 @@ export async function getMovieSongs(movieId, signal) {
   return payload
 }
 
-export async function getRecommendations(movieId, options) {
+export async function getRecommendations(movieId, options = {}) {
+  const { media_type: mediaType = 'same', ...recommendationOptions } = options
   const payload = await request('/recommend', {
     method: 'POST',
-    body: JSON.stringify({ movie_id: movieId, ...options }),
+    body: JSON.stringify({
+      movie_id: movieId,
+      ...recommendationOptions,
+      media_type: mediaType,
+    }),
   })
   if (!Array.isArray(payload.recommendations)) {
     throw new Error('Recommendations were not in the expected format.')

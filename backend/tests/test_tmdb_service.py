@@ -48,6 +48,63 @@ class TMDBServiceTests(unittest.TestCase):
         self.assertEqual(result["backdrop_url"], "https://image.tmdb.org/t/p/w1280/backdrop.jpg")
         self.assertEqual(cached, result)
 
+    def test_tmdb_artwork_cache_and_endpoint_are_media_type_specific(self):
+        service = TMDBService(token="test-token")
+        responses = [
+            self.response({
+                "poster_path": "/movie-poster.jpg",
+                "backdrop_path": "/movie-backdrop.jpg",
+            }),
+            self.response({
+                "poster_path": "/tv-poster.jpg",
+                "backdrop_path": "/tv-backdrop.jpg",
+            }),
+        ]
+        with patch("backend.tmdb_service.urlopen", side_effect=responses) as fetch:
+            movie = service.get_movie_artwork(313101, media_type="movie")
+            series = service.get_movie_artwork(313101, media_type="tv")
+            cached_movie = service.get_movie_artwork(313101, media_type="movie")
+            cached_series = service.get_movie_artwork(313101, media_type="tv")
+
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(
+            [call.args[0].full_url for call in fetch.call_args_list],
+            [f"{TMDB_API_BASE}/movie/313101", f"{TMDB_API_BASE}/tv/313101"],
+        )
+        self.assertEqual(movie["poster_path"], "/movie-poster.jpg")
+        self.assertEqual(series["poster_path"], "/tv-poster.jpg")
+        self.assertEqual(cached_movie, movie)
+        self.assertEqual(cached_series, series)
+
+    def test_tv_lookup_uses_exact_tv_search_and_never_guesses_from_movie_title(self):
+        service = TMDBService(token="test-token")
+        responses = [
+            self.response({}),
+            self.response({
+                "results": [{
+                    "id": 313101,
+                    "name": "Musafir Cafe",
+                    "first_air_date": "2026-07-24",
+                    "poster_path": None,
+                    "backdrop_path": None,
+                }]
+            }),
+        ]
+        with patch("backend.tmdb_service.urlopen", side_effect=responses) as fetch:
+            artwork = service.get_movie_artwork(
+                313101,
+                title="Musafir Cafe",
+                year=2026,
+                media_type="tv",
+            )
+
+        urls = [call.args[0].full_url for call in fetch.call_args_list]
+        self.assertEqual(urls[0], f"{TMDB_API_BASE}/tv/313101")
+        self.assertTrue(urls[1].startswith(f"{TMDB_API_BASE}/search/tv?"))
+        self.assertFalse(any("/movie/" in url or "/search/movie?" in url for url in urls))
+        self.assertIsNone(artwork["poster_path"])
+        self.assertIsNone(artwork["poster_url"])
+
     def test_tmdb_id_is_queried_before_imdb_and_supplies_missing_backdrop(self):
         service = TMDBService(token="test-token")
         responses = [

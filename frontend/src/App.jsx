@@ -15,6 +15,33 @@ import { getMovieDetails, getRecommendations, searchMovies } from './services/ap
 import { useDebounce } from './hooks/useDebounce.js'
 
 const MOVIE_SEARCH_PAGE_SIZE = 20
+const MEDIA_TYPE_OPTIONS = [
+  { value: 'movie', label: 'Movies' },
+  { value: 'tv', label: 'Web Series' },
+  { value: 'all', label: 'All' },
+]
+
+function MediaTypeSwitcher({
+  mediaType,
+  onChange,
+  ariaLabel = 'Choose catalogue media type',
+}) {
+  return (
+    <div className="media-switcher" role="group" aria-label={ariaLabel}>
+      {MEDIA_TYPE_OPTIONS.map((option) => (
+        <button
+          key={option.value}
+          className="media-switcher__option"
+          type="button"
+          aria-pressed={mediaType === option.value}
+          onClick={() => onChange(option.value)}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  )
+}
 
 function StatusMessage({ kind = 'empty', title, children, onRetry, actionLabel, onAction }) {
   return (
@@ -50,12 +77,14 @@ function App() {
     user,
   } = useUserMovies()
   const [query, setQuery] = useState('')
+  const [mediaType, setMediaType] = useState('movie')
   const debouncedQuery = useDebounce(query, 350)
   const [immediateSearchQuery, setImmediateSearchQuery] = useState('')
   const [searchResult, setSearchResult] = useState({
     query: '',
     attempt: -1,
     field: 'all',
+    mediaType: 'movie',
     movies: [],
     status: 'idle',
     error: '',
@@ -77,6 +106,7 @@ function App() {
   const [detailsAttempt, setDetailsAttempt] = useState(0)
   const [recommendations, setRecommendations] = useState([])
   const [recommendationState, setRecommendationState] = useState({ status: 'idle', error: '' })
+  const [recommendMediaType, setRecommendMediaType] = useState('movie')
   const [suggestionOpen, setSuggestionOpen] = useState(false)
   const [adminLinkOpen, setAdminLinkOpen] = useState(false)
   const [customActionUrl, setCustomActionUrl] = useState(() => {
@@ -106,6 +136,7 @@ function App() {
   const detailsRef = useRef(null)
   const libraryRef = useRef(null)
   const healthPingStartedRef = useRef(false)
+  const recommendationAttemptRef = useRef(0)
   const [selectionVersion, setSelectionVersion] = useState(0)
   const selectionVersionRef = useRef(0)
   const pendingDetailsScrollRef = useRef(0)
@@ -115,6 +146,7 @@ function App() {
   const isCurrentSearch = searchResult.query === normalizedDebouncedQuery
     && searchResult.attempt === searchAttempt
     && searchResult.field === searchField
+    && searchResult.mediaType === mediaType
   const searchStatus = !normalizedQuery
     ? 'idle'
     : isDebouncing || !isCurrentSearch
@@ -127,6 +159,11 @@ function App() {
       ? detailsResult.status
       : 'loading'
   const movie = isCurrentDetails ? detailsResult.movie : null
+  const recommendationLabels = recommendMediaType === 'tv'
+    ? { action: 'Find similar series', heading: 'Similar series' }
+    : recommendMediaType === 'all'
+      ? { action: 'Find matching titles', heading: 'Matching movies & series' }
+      : { action: 'Find similar movies', heading: 'Similar movies' }
 
   useEffect(() => {
     if (healthPingStartedRef.current) return
@@ -175,12 +212,14 @@ function App() {
       0,
       searchField,
       controller.signal,
+      mediaType,
     )
       .then(({ movies, hasMore, nextOffset }) => {
         setSearchResult({
           query: normalizedDebouncedQuery,
           attempt: searchAttempt,
           field: searchField,
+          mediaType,
           movies,
           status: 'success',
           error: '',
@@ -194,6 +233,7 @@ function App() {
             query: normalizedDebouncedQuery,
             attempt: searchAttempt,
             field: searchField,
+            mediaType,
             movies: [],
             status: 'error',
             error: error.message,
@@ -202,7 +242,7 @@ function App() {
       })
 
     return () => controller.abort()
-  }, [normalizedDebouncedQuery, searchAttempt, searchField])
+  }, [normalizedDebouncedQuery, searchAttempt, searchField, mediaType])
 
   useEffect(() => {
     if (!selectedId) return undefined
@@ -246,9 +286,21 @@ function App() {
     detailsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   }, [detailsStatus, selectionVersion])
 
-  function handleSelectMovie(movieId) {
+  function handleSelectMovie(movieId, selectedMediaType) {
     if (!movieId) return
+    const selectedSeed = [...searchResult.movies, ...recommendations].find(
+      (item) => (item.movie_id ?? item.Movie_ID) === movieId,
+    )
+    const seedMediaType = selectedMediaType
+      ?? selectedSeed?.media_type
+      ?? selectedSeed?.Media_Type
+    setRecommendMediaType(mediaType === 'all'
+      ? 'all'
+      : seedMediaType === 'tv' || seedMediaType === 'movie'
+        ? seedMediaType
+        : mediaType)
     setLibraryOpen(false)
+    recommendationAttemptRef.current += 1
     const nextVersion = selectionVersionRef.current + 1
     selectionVersionRef.current = nextVersion
     pendingDetailsScrollRef.current = nextVersion
@@ -289,6 +341,12 @@ function App() {
     setSearchField(field)
   }
 
+  function handleMediaTypeChange(nextMediaType) {
+    if (nextMediaType === mediaType) return
+    resetMoviePagination()
+    setMediaType(nextMediaType)
+  }
+
   function resetMoviePagination() {
     loadMoreMoviesAbortRef.current?.abort()
     loadMoreMoviesAbortRef.current = null
@@ -317,12 +375,14 @@ function App() {
         nextMoviesOffset,
         searchField,
         controller.signal,
+        mediaType,
       )
       if (controller.signal.aborted) return
       setSearchResult((current) => (
         current.query === normalizedDebouncedQuery
         && current.attempt === searchAttempt
         && current.field === searchField
+        && current.mediaType === mediaType
           ? { ...current, movies: [...current.movies, ...movies] }
           : current
       ))
@@ -349,8 +409,11 @@ function App() {
     setSuggestionOpen(true)
   }
 
-  async function handleRecommend() {
+  async function handleRecommend(recommendationMediaType = recommendMediaType) {
     if (!movie?.movie_id) return
+    const attempt = recommendationAttemptRef.current + 1
+    recommendationAttemptRef.current = attempt
+    setRecommendations([])
     setRecommendationState({ status: 'loading', error: '' })
     try {
       const { languages, language_balance: balanceLanguages, ...recommendationOptions } = options
@@ -358,13 +421,22 @@ function App() {
         ...recommendationOptions,
         ...(languages.length ? { languages } : {}),
         language_balance: languages.length > 1 && balanceLanguages,
+        media_type: recommendationMediaType,
       })
+      if (attempt !== recommendationAttemptRef.current) return
       setRecommendations(results)
       setRecommendationState({ status: 'success', error: '' })
     } catch (error) {
+      if (attempt !== recommendationAttemptRef.current) return
       setRecommendations([])
       setRecommendationState({ status: 'error', error: error.message })
     }
+  }
+
+  function handleRecommendationMediaTypeChange(nextMediaType) {
+    if (nextMediaType === recommendMediaType) return
+    setRecommendMediaType(nextMediaType)
+    if (movie?.movie_id) handleRecommend(nextMediaType)
   }
 
   function focusHomeSearch() {
@@ -397,6 +469,7 @@ function App() {
         displayName={displayName}
         searchField={searchField}
         onSearchFieldChange={handleSearchFieldChange}
+        mediaType={mediaType}
       />
       {authError && (
         <div className="account-alert" role="alert">
@@ -431,17 +504,26 @@ function App() {
         <section className="content-section discover-section" id="discover" ref={searchSectionRef}>
           <div className="section-heading">
             <div>
-              <span className="eyebrow">OUR NEXT FAVORITE FILM</span>
-              <h2>Find your kind of movie</h2>
-              <p>Search the catalogue by title and choose a film to explore.</p>
+              <span className="eyebrow">YOUR NEXT FAVORITE WATCH</span>
+              <h2>
+                {mediaType === 'tv'
+                  ? 'Find your kind of series'
+                  : mediaType === 'all'
+                    ? 'Find your next watch'
+                    : 'Find your kind of movie'}
+              </h2>
+              <p>Search the catalogue by title and choose a {mediaType === 'tv' ? 'series' : mediaType === 'all' ? 'title' : 'film'} to explore.</p>
             </div>
-            {normalizedQuery && (
-              <span className="result-count">
-                {searchStatus === 'success'
-                  ? `Showing ${searchResult.movies.length}${hasMoreMovies ? '+' : ''} ${searchResult.movies.length === 1 ? 'movie' : 'movies'}`
-                  : 'Searching'}
-              </span>
-            )}
+            <div className="section-heading__tools">
+              <MediaTypeSwitcher mediaType={mediaType} onChange={handleMediaTypeChange} />
+              {normalizedQuery && (
+                <span className="result-count">
+                  {searchStatus === 'success'
+                    ? `Showing ${searchResult.movies.length}${hasMoreMovies ? '+' : ''} ${mediaType === 'tv' ? 'series' : mediaType === 'all' ? 'titles' : searchResult.movies.length === 1 ? 'movie' : 'movies'}`
+                    : 'Searching'}
+                </span>
+              )}
+            </div>
           </div>
 
           <form className="home-search" role="search" onSubmit={(event) => event.preventDefault()}>
@@ -461,8 +543,8 @@ function App() {
           </form>
 
           {!normalizedQuery && (
-            <StatusMessage kind="empty" title="Start with a movie title">
-              Search the catalogue to see real movies and build a recommendation from your pick.
+            <StatusMessage kind="empty" title={`Start with a ${mediaType === 'tv' ? 'series' : mediaType === 'all' ? 'title' : 'movie'} title`}>
+              Search the catalogue to explore a pick and build a recommendation.
             </StatusMessage>
           )}
           {normalizedQuery && searchStatus === 'loading' && (
@@ -478,7 +560,7 @@ function App() {
           {normalizedQuery && searchStatus === 'success' && searchResult.movies.length === 0 && (
             <StatusMessage
               kind="empty"
-              title={`No movies found for “${normalizedQuery}”`}
+              title={`No ${mediaType === 'tv' ? 'series' : mediaType === 'all' ? 'titles' : 'movies'} found for “${normalizedQuery}”`}
               actionLabel="Can’t find it? Suggest this movie"
               onAction={() => openSuggestion(normalizedQuery)}
             >
@@ -523,8 +605,25 @@ function App() {
                   <div className="section-heading recommendation-heading">
                     <div>
                       <span className="eyebrow">MADE FOR YOUR TASTE</span>
-                      <h2>Find similar movies</h2>
+                      <h2>{recommendationLabels.heading}</h2>
                       <p>Fine-tune what matters, then let Picks4U find your next watch.</p>
+                    </div>
+                    <div
+                      className="section-heading__tools"
+                      aria-busy={recommendationState.status === 'loading'}
+                    >
+                      <MediaTypeSwitcher
+                        ariaLabel="Choose recommendation media type"
+                        mediaType={recommendMediaType}
+                        onChange={handleRecommendationMediaTypeChange}
+                      />
+                      {['loading', 'success'].includes(recommendationState.status) && (
+                        <span className="result-count">
+                          {recommendationState.status === 'loading'
+                            ? 'Updating…'
+                            : `${recommendations.length} recommendations`}
+                        </span>
+                      )}
                     </div>
                   </div>
                   <RecommendationControls
@@ -532,6 +631,7 @@ function App() {
                     onChange={setOptions}
                     onSubmit={handleRecommend}
                     isLoading={recommendationState.status === 'loading'}
+                    submitLabel={recommendationLabels.action}
                   />
                   {recommendationState.status === 'loading' && (
                     <StatusMessage kind="loading" title="Finding your next favorite">
@@ -539,20 +639,26 @@ function App() {
                     </StatusMessage>
                   )}
                   {recommendationState.status === 'error' && (
-                    <StatusMessage kind="error" title="Recommendations could not be generated" onRetry={handleRecommend}>
+                    <StatusMessage kind="error" title="Recommendations could not be generated" onRetry={() => handleRecommend()}>
                       {recommendationState.error}
                     </StatusMessage>
                   )}
                   {recommendationState.status === 'success' && recommendations.length === 0 && (
-                    <StatusMessage kind="empty" title="No similar movies found">
-                      Try a different language mode or another movie.
+                    <StatusMessage
+                      kind="empty"
+                      title={recommendMediaType === 'tv'
+                        ? 'No similar series found'
+                        : recommendMediaType === 'all'
+                          ? 'No similar titles found'
+                          : 'No similar movies found'}
+                    >
+                      Try a different language mode or another title.
                     </StatusMessage>
                   )}
                   {recommendations.length > 0 && (
                     <div className="recommendation-results">
                       <div className="results-subheading">
                         <h3>Picked for you</h3>
-                        <span>{recommendations.length} recommendations</span>
                       </div>
                       <MovieGrid
                         movies={recommendations}
