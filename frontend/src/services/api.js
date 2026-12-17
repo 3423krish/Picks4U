@@ -107,6 +107,19 @@ export async function searchMovies(query, limit = 20, offset = 0, field = 'all',
   }
 }
 
+export async function getLiveDiscover(signal) {
+  const payload = await request('/live-discover', { signal })
+  if (
+    typeof payload.available !== 'boolean'
+    || !Array.isArray(payload.trending)
+    || !Array.isArray(payload.new_movies)
+    || !Array.isArray(payload.new_series)
+  ) {
+    throw new Error('Live discovery results were not in the expected format.')
+  }
+  return payload
+}
+
 export async function getMovieDetails(movieId, signal) {
   const payload = await request(`/movie/${encodeURIComponent(movieId)}`, { signal })
   if (typeof payload.movie_id !== 'string' || typeof payload.title !== 'string') {

@@ -1,7 +1,7 @@
 import json
 import unittest
 from io import BytesIO
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
@@ -47,6 +47,172 @@ class TMDBServiceTests(unittest.TestCase):
         self.assertEqual(result["poster_url"], "https://image.tmdb.org/t/p/w500/poster.jpg")
         self.assertEqual(result["backdrop_url"], "https://image.tmdb.org/t/p/w1280/backdrop.jpg")
         self.assertEqual(cached, result)
+
+    def test_live_discover_normalizes_and_caches_three_shelves(self):
+        service = TMDBService(token="test-token")
+        responses = [
+            self.response({"results": [
+                {
+                    "id": 101,
+                    "media_type": "movie",
+                    "title": "Trending Film",
+                    "release_date": "2026-01-02",
+                    "genre_ids": [28],
+                    "vote_average": 8.2,
+                    "poster_path": "/film.jpg",
+                },
+                {
+                    "id": 202,
+                    "media_type": "tv",
+                    "name": "Trending Series",
+                    "first_air_date": "2025-03-04",
+                    "genre_ids": [10765],
+                },
+                {"id": 303, "media_type": "person", "name": "Actor"},
+            ]}),
+            self.response({"results": [{
+                "id": 404,
+                "title": "Now Playing",
+                "release_date": "2026-05-06",
+            }]}),
+            self.response({"results": [{
+                "id": 505,
+                "name": "On Air",
+                "first_air_date": "2026-04-07",
+            }]}),
+        ]
+        with patch("backend.tmdb_service.urlopen", side_effect=responses) as fetch:
+            results = service.get_live_discover()
+            cached = service.get_live_discover()
+
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(
+            [urlsplit(call.args[0].full_url).path for call in fetch.call_args_list],
+            [
+                "/3/trending/all/week",
+                "/3/movie/now_playing",
+                "/3/tv/on_the_air",
+            ],
+        )
+        self.assertEqual(
+            parse_qs(urlsplit(fetch.call_args_list[1].args[0].full_url).query)["region"],
+            ["IN"],
+        )
+        self.assertEqual(results, cached)
+        self.assertEqual(results["trending"][0]["source"], "tmdb_live")
+        self.assertEqual(results["trending"][0]["year"], 2026)
+        self.assertEqual(results["trending"][0]["genres"], ["Action"])
+        self.assertEqual(results["trending"][1]["media_type"], "tv")
+        self.assertEqual(len(results["trending"]), 2)
+
+    def test_live_cache_expires_after_six_hours(self):
+        service = TMDBService(token="test-token")
+        fetch = Mock(side_effect=["first", "second"])
+        with patch(
+            "backend.tmdb_service.time.monotonic",
+            side_effect=[
+                100, 100, 100, 100,
+                100 + 6 * 60 * 60,
+                100 + 6 * 60 * 60,
+                100 + 6 * 60 * 60,
+            ],
+        ):
+            first = service._cached_lookup(
+                "live-test",
+                fetch,
+                service.LIVE_CACHE_TTL_SECONDS,
+            )
+            cached = service._cached_lookup(
+                "live-test",
+                fetch,
+                service.LIVE_CACHE_TTL_SECONDS,
+            )
+            expired = service._cached_lookup(
+                "live-test",
+                fetch,
+                service.LIVE_CACHE_TTL_SECONDS,
+            )
+
+        self.assertEqual((first, cached, expired), ("first", "first", "second"))
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_live_search_filters_people_and_full_metadata_builds_soup(self):
+        service = TMDBService(token="test-token")
+        with patch(
+            "backend.tmdb_service.urlopen",
+            side_effect=[
+                self.response({"results": [
+                    {"id": 1, "media_type": "person", "name": "Actor"},
+                    {
+                        "id": 2,
+                        "media_type": "tv",
+                        "name": "Live Series",
+                        "first_air_date": "2024-01-01",
+                    },
+                ]}),
+                self.response({
+                    "id": 2,
+                    "name": "Live Series",
+                    "original_name": "Live Series",
+                    "first_air_date": "2024-01-01",
+                    "genres": [{"id": 18, "name": "Drama"}],
+                    "keywords": {"results": [{"id": 3, "name": "family"}]},
+                    "credits": {
+                        "cast": [{"name": "Lead Actor"}],
+                        "crew": [{"job": "Creator", "name": "Series Creator"}],
+                    },
+                    "spoken_languages": [{
+                        "iso_639_1": "en",
+                        "english_name": "English",
+                    }],
+                    "original_language": "en",
+                    "overview": "A story about a family.",
+                    "vote_average": 7.5,
+                    "vote_count": 40,
+                    "poster_path": "/series.jpg",
+                }),
+            ],
+        ) as fetch:
+            results = service.search_tmdb_live("Live Series")
+            details = service.get_tmdb_full_metadata(2, "tv")
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["movie_id"], "tmdb:tv:2")
+        self.assertEqual(results[0]["source"], "tmdb_live")
+        self.assertEqual(details["media_type"], "tv")
+        self.assertEqual(details["director"], "Series Creator")
+        self.assertEqual(details["primary_language"], "English")
+        self.assertEqual(details["metadata_soup"], "A story about a family.")
+        self.assertEqual(
+            parse_qs(urlsplit(fetch.call_args.args[0].full_url).query)[
+                "append_to_response"
+            ],
+            ["credits,keywords"],
+        )
+
+    def test_api_key_fallback_is_sent_only_to_tmdb(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "TMDB_ACCESS_TOKEN": "",
+                "TMDB_READ_ACCESS_TOKEN": "",
+                "TMDB_API_KEY": "test-api-key",
+            },
+            clear=False,
+        ):
+            service = TMDBService()
+        with patch(
+            "backend.tmdb_service.urlopen",
+            return_value=self.response({"results": []}),
+        ) as fetch:
+            service.search_tmdb_live("No Match")
+
+        request = fetch.call_args.args[0]
+        self.assertEqual(
+            parse_qs(urlsplit(request.full_url).query)["api_key"],
+            ["test-api-key"],
+        )
+        self.assertIsNone(request.get_header("Authorization"))
 
     def test_tmdb_artwork_cache_and_endpoint_are_media_type_specific(self):
         service = TMDBService(token="test-token")

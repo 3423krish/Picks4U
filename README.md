@@ -390,17 +390,22 @@ notepad .env
 
 ### Optional TMDB artwork and lookups
 
-Set the TMDB v4 Read Access Token in `.env` if you want live TMDB artwork and
-suggestion autofill. Replace the placeholder with your own token; leave the
-setting empty if you do not need TMDB:
+Set the TMDB v4 Read Access Token in `.env` if you want live discovery, hybrid
+search, recommendations for new titles, artwork, and suggestion autofill.
+`TMDB_ACCESS_TOKEN` is preferred; the existing `TMDB_READ_ACCESS_TOKEN` name
+remains supported, and `TMDB_API_KEY` is accepted as a v3-key fallback. Replace
+the placeholder with your own credential; leave the settings empty if you do
+not need TMDB:
 
 ```env
-TMDB_READ_ACCESS_TOKEN=YOUR_FULL_TMDB_V4_READ_ACCESS_TOKEN
+TMDB_ACCESS_TOKEN=YOUR_FULL_TMDB_V4_READ_ACCESS_TOKEN
 ```
 
-Use the TMDB **API Read Access Token (v4)**, not the v3 API key. Do not include
-the `Bearer ` prefix; the backend adds it. Restart Flask after changing the
-token. The frontend never receives the credential.
+For best compatibility, use the TMDB **API Read Access Token (v4)** and do not
+include the `Bearer ` prefix; the backend adds it. If you only have a v3 API key,
+set `TMDB_API_KEY` instead. Restart Flask after changing credentials. The
+backend uses an in-memory six-hour cache for live discovery, search, and detail
+metadata; credentials are never sent to the frontend.
 
 When a catalogue TMDB ID is missing, artwork lookup can use an exact IMDb ID
 with TMDB's find endpoint; it does not guess by title. Failures or absent

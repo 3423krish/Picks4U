@@ -1,4 +1,5 @@
 import difflib
+import logging
 import re
 
 import numpy as np
@@ -6,6 +7,8 @@ import pandas as pd
 from scipy import sparse
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.preprocessing import normalize
+
+LOGGER = logging.getLogger(__name__)
 
 
 def split_pipe(value):
@@ -172,7 +175,6 @@ def prepare_catalogue(movies_raw):
 
 
 def build_feature_matrices(movies):
-    """Fit the v2 notebook's six TF-IDF blocks once for this catalogue."""
     def identity_analyzer(tokens):
         return tokens
 
@@ -287,6 +289,86 @@ class MediaAwareVectorizer:
         )
         return normalize(combined).tocsr()
 
+    def transform_for_media(self, values, media_type):
+        if media_type != "movie":
+            return self.transform(values)
+        movie_features = self.movie_vectorizer.transform(values)
+        tv_only = sparse.csr_matrix(
+            (movie_features.shape[0], len(self.extra_columns)),
+            dtype=movie_features.dtype,
+        )
+        return sparse.hstack([movie_features, tv_only], format="csr")
+
+
+def build_query_vectorizers(movies):
+    """Fit query transformers with vocabularies aligned to the catalogue matrices."""
+    def identity_analyzer(tokens):
+        return tokens
+
+    def create_vectorizers():
+        return {
+            "genres": TfidfVectorizer(analyzer=identity_analyzer),
+            "keywords": TfidfVectorizer(stop_words="english", min_df=2, sublinear_tf=True),
+            "text": TfidfVectorizer(
+                stop_words="english", ngram_range=(1, 2), min_df=2,
+                max_features=40000, sublinear_tf=True,
+            ),
+            "cast": TfidfVectorizer(analyzer=identity_analyzer),
+            "director": TfidfVectorizer(analyzer=identity_analyzer),
+            "title": TfidfVectorizer(analyzer=identity_analyzer),
+        }
+
+    feature_inputs = {
+        "genres": movies["genres"].tolist(),
+        "keywords": movies["keyword_text"].tolist(),
+        "text": movies["text"].tolist(),
+        "cast": movies["cast_tok"].tolist(),
+        "director": movies["director_tok"].tolist(),
+        "title": movies["title_tok"].tolist(),
+    }
+    tv_mask = movies["media_type"].eq("tv").to_numpy()
+    movie_mask = ~tv_mask
+    if not movie_mask.any():
+        movie_mask = np.ones(len(movies), dtype=bool)
+        tv_mask = np.zeros(len(movies), dtype=bool)
+
+    movie_vectorizers = create_vectorizers()
+    tv_vectorizers = create_vectorizers()
+    vectorizers = {}
+    for block, movie_vectorizer in movie_vectorizers.items():
+        movie_inputs = [
+            value for value, is_movie in zip(feature_inputs[block], movie_mask)
+            if is_movie
+        ]
+        movie_vectorizer.fit(movie_inputs)
+        tv_vectorizer = tv_vectorizers[block] if tv_mask.any() else None
+        extra_columns = []
+        extra_tokens = []
+        if tv_vectorizer is not None:
+            tv_inputs = [
+                value for value, is_tv in zip(feature_inputs[block], tv_mask)
+                if is_tv
+            ]
+            tv_vectorizer.fit(tv_inputs)
+            extra_tokens = [
+                token for token in tv_vectorizer.vocabulary_
+                if token not in movie_vectorizer.vocabulary_
+            ]
+            extra_columns = [
+                tv_vectorizer.vocabulary_[token] for token in extra_tokens
+            ]
+        vectorizers[block] = (
+            MediaAwareVectorizer(
+                movie_vectorizer,
+                tv_vectorizer,
+                extra_columns,
+                extra_tokens,
+            )
+            if tv_vectorizer is not None and extra_columns
+            else movie_vectorizer
+        )
+    return vectorizers
+
 
 DEFAULT_WEIGHTS = {"genres": 3.0, "keywords": 2.0, "text": 1.5, "cast": 1.5, "director": 1.0, "title": 0.5, "year": 0.75}
 # "What matters most to you?"  -> ready-made weight sets (usable as  weights=PRESETS["story_first"])
@@ -302,6 +384,7 @@ LANGUAGE_MODES  = {"ignore": 0.0, "balanced": 0.15, "prefer": 0.6, "strict": 0.0
 class MovieRecommender:
     def __init__(self, movies, X, vecs, weights=DEFAULT_WEIGHTS, year_scale=12.0, missing_penalty=0.5):
         self.m, self.X, self.vecs, self.weights, self.tau = movies.reset_index(drop=True), X, vecs, dict(weights), year_scale
+
         self.missing_penalty = missing_penalty
         self.N        = len(self.m)
         self.year     = self.m.year.to_numpy(float)
@@ -342,6 +425,7 @@ class MovieRecommender:
 
         # people lookup (display name by normalised token)
         self.people = {}
+        self._query_vecs_cache = None
         for cast, director_list in zip(
             self.m.cast_display,
             self.m.directors_list
@@ -407,8 +491,6 @@ class MovieRecommender:
 
     # ---------------------------------------------------------------- similarity
     def block_sims(self, q, q_year=None, coverage=None):
-        # cosine per block. For preference queries `coverage` = {block: alpha} blends in "share of requested tokens present":
-        # a movie with Sci-Fi + Action + Thriller still fully satisfies a request for "Sci-Fi" (plain cosine would punish the extras).
         coverage, sims = coverage or {}, {}
         for b, qb in q.items():
             if qb is None or qb.nnz == 0: continue
@@ -650,6 +732,142 @@ class MovieRecommender:
             languages=languages, lang_balance=lang_balance, media_mask=media_mask,
         )
 
+    def recommend_by_metadata(
+        self,
+        metadata,
+        n=10,
+        language=None,
+        language_mode="balanced",
+        quality_weight=0.1,
+        diversify=False,
+        weights=None,
+        languages=None,
+        lang_balance=False,
+        media_type="same",
+    ):
+        """Recommend catalogue items from live metadata using the existing feature space."""
+        if media_type not in {"same", "movie", "tv", "all"}:
+            raise ValueError("'media_type' must be one of: same, movie, tv, all.")
+        if language_mode not in LANGUAGE_MODES:
+            raise ValueError(f"'language_mode' must be one of: {', '.join(LANGUAGE_MODES)}.")
+
+        title = str(metadata.get("title") or "").strip()
+        title_clean = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", title.lower())).strip()
+        title_tokens = title_clean.split()
+        title_tokens = [token for token in title_tokens if token not in ENGLISH_STOP_WORDS] or title_tokens
+        genres = [
+            canon_genre(genre)
+            for genre in metadata.get("genres", [])
+            if isinstance(genre, str) and genre.strip()
+        ]
+        keywords = [
+            keyword.strip()
+            for keyword in metadata.get("keywords", [])
+            if isinstance(keyword, str) and keyword.strip()
+        ]
+        cast = [
+            norm_token(name)
+            for name in metadata.get("cast", [])
+            if isinstance(name, str) and norm_token(name)
+        ]
+        directors = [
+            norm_token(name)
+            for name in metadata.get("directors", [])
+            if isinstance(name, str) and norm_token(name)
+        ]
+        soup = metadata.get("metadata_soup")
+        if not isinstance(soup, str) or not soup.strip():
+            soup = " ".join(
+                value for value in [
+                    str(metadata.get("overview") or ""),
+                    str(metadata.get("tagline") or ""),
+                ] if value
+            ).strip()
+        feature_values = {
+            "genres": genres,
+            "keywords": " ".join(keywords),
+            "text": soup,
+            "cast": cast,
+            "director": directors,
+            "title": title_tokens,
+        }
+        vectorizers = self.vecs
+        if not all(block in vectorizers for block in self.X):
+            if self._query_vecs_cache is None:
+                self._query_vecs_cache = build_query_vectorizers(self.m)
+            vectorizers = self._query_vecs_cache
+        query = {}
+        query_media_type = metadata.get("media_type", "movie")
+        for block in self.X:
+            vectorizer = vectorizers[block]
+            if isinstance(vectorizer, MediaAwareVectorizer):
+                vector = vectorizer.transform_for_media(
+                    [feature_values[block]],
+                    query_media_type,
+                ).tocsr()
+            else:
+                vector = vectorizer.transform([feature_values[block]]).tocsr()
+            if vector.shape[1] == self.X[block].shape[1]:
+                query[block] = vector
+            else:
+                LOGGER.warning(
+                    "Skipping live-query %s features because the fitted vocabulary does not match the stored matrix.",
+                    block,
+                )
+        if not query:
+            raise ValueError("Live title metadata could not be matched to the catalogue feature space.")
+
+        year_value = metadata.get("year", metadata.get("release_year"))
+        try:
+            query_year = float(year_value) if year_value is not None else None
+        except (TypeError, ValueError):
+            query_year = None
+        if query_year is not None and not np.isfinite(query_year):
+            query_year = None
+        media_mask = (
+            None
+            if media_type == "all"
+            else self.m.media_type.eq(
+                metadata.get("media_type", "movie") if media_type == "same" else media_type
+            ).to_numpy()
+        )
+        target_languages = self._as_language_list(languages)
+        target_language = target_languages or (
+            language if language_mode != "ignore" else None
+        )
+        indices, scores = self.rank(
+            self.block_sims(query, query_year),
+            n=n,
+            weights=weights,
+            lang_target=target_language,
+            lang_bonus=LANGUAGE_MODES[language_mode],
+            strict=language_mode == "strict",
+            quality_weight=quality_weight,
+            diversify=diversify,
+            extra_mask=media_mask,
+            lang_balance=lang_balance,
+        )
+        query_genres = set(genres)
+        query_keywords = set(keywords)
+        return self._present(
+            indices,
+            scores,
+            lambda index: (
+                "genre: " + "/".join(
+                    genre for genre in self.m.iloc[index].genres if genre in query_genres
+                )
+                if any(genre in query_genres for genre in self.m.iloc[index].genres)
+                else (
+                    "themes: " + ", ".join(
+                        keyword for keyword in self.m.iloc[index].keywords
+                        if keyword in query_keywords
+                    )[:100]
+                    if any(keyword in query_keywords for keyword in self.m.iloc[index].keywords)
+                    else ""
+                )
+            ),
+        )
+
     def _recommend_from_index(self, qi, n, language, language_mode, quality_weight,
                               diversify, weights, verbose, languages=None, lang_balance=False,
                               media_mask=None):
@@ -687,22 +905,56 @@ class MovieRecommender:
                                  diversify=False, weights=None):
         # cold-start: no movie needed, describe what you want
         q, notes = {}, []
+        if not all(block in self.vecs for block in self.X):
+            if self._query_vecs_cache is None:
+                self._query_vecs_cache = build_query_vectorizers(self.m)
+            vectorizers = self._query_vecs_cache
+        else:
+            vectorizers = self.vecs
+
+        def compatible_transform(block, values):
+            vectorizer = vectorizers.get(block)
+            if vectorizer is None:
+                return None
+            vector = vectorizer.transform(values).tocsr()
+            return vector if vector.shape[1] == self.X[block].shape[1] else None
+
         if genres:
             gs = [canon_genre(g) for g in genres]
-            bad = [g for g in gs if g not in self.vecs["genres"].vocabulary_]
-            if bad: notes.append(f"unknown genre(s) ignored: {bad}. Available: {sorted(self.vecs['genres'].vocabulary_)}")
-            q["genres"] = self.vecs["genres"].transform([[g for g in gs if g not in bad]])
+            genre_vectorizer = vectorizers.get("genres")
+            vocabulary = getattr(genre_vectorizer, "vocabulary_", {})
+            bad = [g for g in gs if g not in vocabulary]
+            if bad: notes.append(f"unknown genre(s) ignored: {bad}. Available: {sorted(vocabulary)}")
+            vector = compatible_transform("genres", [[g for g in gs if g not in bad]])
+            if vector is not None:
+                q["genres"] = vector
         if actors:
             toks = [norm_token(a) for a in actors]
-            bad = [a for a, t in zip(actors, toks) if t not in self.vecs["cast"].vocabulary_]
+            cast_vectorizer = vectorizers.get("cast")
+            vocabulary = getattr(cast_vectorizer, "vocabulary_", {})
+            bad = [a for a, t in zip(actors, toks) if t not in vocabulary]
             if bad: notes.append(f"actor(s) not in data: {bad} (try .find_person('name'))")
-            q["cast"] = self.vecs["cast"].transform([[t for t in toks if t in self.vecs["cast"].vocabulary_]])
+            vector = compatible_transform("cast", [[t for t in toks if t in vocabulary]])
+            if vector is not None:
+                q["cast"] = vector
         if director:
             t = norm_token(director)
-            if t in self.vecs["director"].vocabulary_: q["director"] = self.vecs["director"].transform([[t]])
-            else: notes.append(f"director not in data: {director} (try .find_person('name'))")
-        if keywords: q["keywords"] = self.vecs["keywords"].transform([" ".join(keywords)])
-        if plot:     q["text"]     = self.vecs["text"].transform([plot.lower()])
+            director_vectorizer = vectorizers.get("director")
+            vocabulary = getattr(director_vectorizer, "vocabulary_", {})
+            if t in vocabulary:
+                vector = compatible_transform("director", [[t]])
+                if vector is not None:
+                    q["director"] = vector
+            else:
+                notes.append(f"director not in data: {director} (try .find_person('name'))")
+        if keywords:
+            vector = compatible_transform("keywords", [" ".join(keywords)])
+            if vector is not None:
+                q["keywords"] = vector
+        if plot:
+            vector = compatible_transform("text", [plot.lower()])
+            if vector is not None:
+                q["text"] = vector
         for nt in notes: print("⚠", nt)
 
         if isinstance(language_mode, str):

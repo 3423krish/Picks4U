@@ -216,6 +216,23 @@ def _error(message, status):
     return jsonify({"error": message}), status
 
 
+def _live_movie_identity(movie_id):
+    match = re.fullmatch(r"tmdb:(movie|tv):(\d+)", movie_id)
+    if not match:
+        return None
+    tmdb_id = normalize_tmdb_id(match.group(2))
+    return (tmdb_id, match.group(1)) if tmdb_id else None
+
+
+def _normalized_title_year(title, year):
+    normalized_title = re.sub(r"[^a-z0-9]", "", str(title or "").casefold())
+    try:
+        normalized_year = str(int(float(year))) if year is not None and not pd.isna(year) else ""
+    except (TypeError, ValueError, OverflowError):
+        normalized_year = ""
+    return normalized_title, normalized_year
+
+
 def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundtrack_service=None):
     """Create the API and initialize the engine once for this app instance."""
     app = Flask(__name__)
@@ -257,6 +274,27 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
             "catalogue_count": engine.N,
             "language_count": len(engine.languages()),
         })
+
+    @app.route("/api/live-discover", methods=["GET"])
+    def live_discover():
+        if not lookup_limiter.allow(request.remote_addr or "unknown"):
+            return _error("Too many TMDB lookups. Please try again later.", 429)
+        service = current_app.config["TMDB_SERVICE"]
+        if not getattr(service, "configured", False):
+            return jsonify({
+                "available": False,
+                "trending": [],
+                "new_movies": [],
+                "new_series": [],
+            })
+        region = request.args.get("region", "IN").strip().upper()
+        try:
+            results = service.get_live_discover(region=region)
+        except ValueError as error:
+            return _error(str(error), 400)
+        except TMDBServiceError as error:
+            return _error(str(error), error.status_code)
+        return jsonify({"available": True, **results})
 
     @app.route("/api/admin/link", methods=["GET"])
     def get_admin_link():
@@ -341,8 +379,20 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         catalogue = current_app.config["MOVIE_RECOMMENDER"].m
         db_path = current_app.config.get("MOVIE_DB_PATH")
         movie_rows = None
+        local_identity_rows = None
+        local_match_count = None
 
         if db_path is not None and db_path.is_file():
+            local_match_uids = _fts5_search_uids(
+                db_path, query, 5, 0, field, media_type
+            )
+            if local_match_uids is not None:
+                local_match_count = len(local_match_uids)
+                local_identity_rows = [
+                    catalogue.iloc[uid]
+                    for uid in local_match_uids
+                    if 0 <= uid < len(catalogue)
+                ]
             uids = _fts5_search_uids(
                 db_path, query, limit + 1, offset, field, media_type
             )
@@ -368,6 +418,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
             matching = catalogue.loc[
                 media_mask & _movie_search_mask(catalogue, query, field)
             ].copy()
+            local_match_count = len(matching)
             matching["_exact_title"] = (
                 matching["title"].fillna("").str.casefold() == query.casefold()
             )
@@ -375,7 +426,12 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                 ["_exact_title", "votes", "movie_id"],
                 ascending=[False, False, True],
                 na_position="last",
-            ).iloc[offset:offset + limit + 1]
+            )
+            local_identity_rows = [
+                matching.iloc[index]
+                for index in range(min(5, len(matching)))
+            ]
+            matching = matching.iloc[offset:offset + limit + 1]
             movie_rows = [movie for _, movie in matching.iterrows()]
 
         has_more = len(movie_rows) > limit
@@ -393,6 +449,61 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                     "poster_url", "media_type", "number_of_seasons",
                 ]
             })
+        service = current_app.config["TMDB_SERVICE"]
+        if (
+            offset == 0
+            and local_match_count is not None
+            and local_match_count < 5
+            and field in {"all", "title"}
+            and getattr(service, "configured", False)
+        ):
+            try:
+                live_results = service.search_tmdb_live(query)
+            except TMDBServiceError as error:
+                LOGGER.warning("Live TMDB search failed for %r: %s", query, error)
+                live_results = []
+            known_tmdb_ids = set()
+            known_title_years = set()
+            for local_movie in local_identity_rows or movie_rows:
+                if local_movie is None:
+                    continue
+                tmdb_id = normalize_tmdb_id(_json_value(local_movie.get("tmdb_id")))
+                if tmdb_id:
+                    known_tmdb_ids.add(tmdb_id)
+                known_title_years.add(_normalized_title_year(
+                    _json_value(local_movie.get("title")),
+                    _json_value(local_movie.get("year")),
+                ))
+            for live_movie in live_results:
+                if media_type != "all" and live_movie["media_type"] != media_type:
+                    continue
+                tmdb_id = normalize_tmdb_id(live_movie.get("tmdb_id"))
+                title_year = _normalized_title_year(
+                    live_movie.get("title"),
+                    live_movie.get("release_year"),
+                )
+                if (
+                    tmdb_id in known_tmdb_ids
+                    or title_year in known_title_years
+                ):
+                    continue
+                results.append({
+                    "movie_id": live_movie["movie_id"],
+                    "title": live_movie["title"],
+                    "year": live_movie["year"],
+                    "release_year": live_movie["release_year"],
+                    "genres": live_movie["genres"],
+                    "overview": live_movie["overview"],
+                    "rating": live_movie["rating"],
+                    "vote_average": live_movie["vote_average"],
+                    "poster_path": live_movie["poster_path"],
+                    "poster_url": live_movie["poster_url"],
+                    "tmdb_id": live_movie["tmdb_id"],
+                    "media_type": live_movie["media_type"],
+                    "source": live_movie["source"],
+                })
+                known_tmdb_ids.add(tmdb_id)
+                known_title_years.add(title_year)
         return jsonify({
             "count": len(results),
             "results": results,
@@ -407,7 +518,21 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         engine = current_app.config["MOVIE_RECOMMENDER"]
         index = engine.id_to_index.get(movie_id)
         if index is None:
-            return _error(f"Movie '{movie_id}' was not found.", 404)
+            live_identity = _live_movie_identity(movie_id)
+            if live_identity is None:
+                return _error(f"Movie '{movie_id}' was not found.", 404)
+            service = current_app.config["TMDB_SERVICE"]
+            if not getattr(service, "configured", False):
+                return _error("TMDB lookup is not configured.", 503)
+            try:
+                details = service.get_tmdb_full_metadata(*live_identity)
+            except ValueError as error:
+                return _error(str(error), 400)
+            except TMDBServiceError as error:
+                return _error(str(error), error.status_code)
+            if details is None:
+                return _error("TMDB title details were not found.", 404)
+            return jsonify(details)
         movie = engine.m.iloc[index]
         tmdb_service = current_app.config["TMDB_SERVICE"]
         artwork = tmdb_service.get_movie_artwork(
@@ -481,8 +606,22 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         movie_id = movie_id.strip()
 
         engine = current_app.config["MOVIE_RECOMMENDER"]
+        live_metadata = None
         if movie_id not in engine.id_to_index:
-            return _error(f"Movie '{movie_id}' was not found.", 404)
+            live_identity = _live_movie_identity(movie_id)
+            if live_identity is None:
+                return _error(f"Movie '{movie_id}' was not found.", 404)
+            service = current_app.config["TMDB_SERVICE"]
+            if not getattr(service, "configured", False):
+                return _error("TMDB lookup is not configured.", 503)
+            try:
+                live_metadata = service.get_tmdb_full_metadata(*live_identity)
+            except ValueError as error:
+                return _error(str(error), 400)
+            except TMDBServiceError as error:
+                return _error(str(error), error.status_code)
+            if live_metadata is None:
+                return _error("TMDB title details were not found.", 404)
 
         media_type = payload.get("media_type", "same")
         if not isinstance(media_type, str):
@@ -557,20 +696,36 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                 400,
             )
 
+        if media_type == "same" and live_metadata is not None:
+            media_type = live_metadata["media_type"]
         try:
-            recommendations = engine.recommend_by_movie_id(
-                movie_id,
-                n=n,
-                language=language,
-                language_mode=language_mode,
-                quality_weight=quality_weight,
-                diversify=diversify,
-                weights=PRESETS[preset] if preset else None,
-                verbose=False,
-                languages=languages or None,
-                lang_balance=language_balance,
-                media_type=media_type,
-            )
+            if live_metadata is not None:
+                recommendations = engine.recommend_by_metadata(
+                    live_metadata,
+                    n=n,
+                    language=language,
+                    language_mode=language_mode,
+                    quality_weight=quality_weight,
+                    diversify=diversify,
+                    weights=PRESETS[preset] if preset else None,
+                    languages=languages or None,
+                    lang_balance=language_balance,
+                    media_type=media_type,
+                )
+            else:
+                recommendations = engine.recommend_by_movie_id(
+                    movie_id,
+                    n=n,
+                    language=language,
+                    language_mode=language_mode,
+                    quality_weight=quality_weight,
+                    diversify=diversify,
+                    weights=PRESETS[preset] if preset else None,
+                    verbose=False,
+                    languages=languages or None,
+                    lang_balance=language_balance,
+                    media_type=media_type,
+                )
         except (KeyError, ValueError) as error:
             return _error(str(error.args[0]), 400)
 

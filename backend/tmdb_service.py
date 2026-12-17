@@ -66,6 +66,7 @@ def _empty_artwork():
 
 class TMDBService:
     CACHE_TTL_SECONDS = 24 * 60 * 60
+    LIVE_CACHE_TTL_SECONDS = 6 * 60 * 60
     FAILURE_CACHE_TTL_SECONDS = 15
     BACKOFF_SECONDS = 10
     AUTH_BACKOFF_SECONDS = 5 * 60
@@ -74,9 +75,30 @@ class TMDBService:
     MAX_RETRIES = 2
     RETRY_DELAYS_SECONDS = (0.1, 0.3)
     RETRYABLE_HTTP_STATUSES = {408, 425, 500, 502, 503, 504}
+    GENRE_NAMES = {
+        12: "Adventure", 14: "Fantasy", 16: "Animation", 18: "Drama",
+        27: "Horror", 28: "Action", 35: "Comedy", 36: "History",
+        37: "Western", 53: "Thriller", 80: "Crime", 99: "Documentary",
+        10749: "Romance", 878: "Science Fiction",
+        9648: "Mystery", 10402: "Music", 10751: "Family",
+        10752: "War", 10759: "Action & Adventure", 10762: "Kids",
+        10763: "News", 10764: "Reality", 10765: "Sci-Fi & Fantasy",
+        10766: "Soap", 10767: "Talk", 10768: "War & Politics",
+        10770: "TV Movie",
+    }
 
     def __init__(self, token=None, timeout=8.0):
-        configured_token = os.getenv("TMDB_READ_ACCESS_TOKEN", "") if token is None else token
+        self._api_key_mode = False
+        if token is None:
+            configured_token = (
+                os.getenv("TMDB_ACCESS_TOKEN", "").strip()
+                or os.getenv("TMDB_READ_ACCESS_TOKEN", "").strip()
+            )
+            if not configured_token:
+                configured_token = os.getenv("TMDB_API_KEY", "").strip()
+                self._api_key_mode = bool(configured_token)
+        else:
+            configured_token = token
         self._token = configured_token.strip() if isinstance(configured_token, str) else ""
         self._timeout = timeout
         self._cache = {}
@@ -468,10 +490,17 @@ class TMDBService:
         }
 
     def _request_json(self, url, strict=False):
+        if self._api_key_mode:
+            separator = "&" if "?" in url else "?"
+            url = f"{url}{separator}{urlencode({'api_key': self._token})}"
         request = Request(
             url,
             headers={
-                "Authorization": f"Bearer {self._token}",
+                **(
+                    {}
+                    if self._api_key_mode
+                    else {"Authorization": f"Bearer {self._token}"}
+                ),
                 "Accept": "application/json",
             },
         )
@@ -611,6 +640,262 @@ class TMDBService:
     @property
     def configured(self):
         return bool(self._token)
+
+    @staticmethod
+    def _result_list(payload, endpoint):
+        results = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(results, list):
+            raise TMDBServiceError(
+                f"TMDB returned invalid results for {endpoint}.",
+                502,
+            )
+        return results
+
+    @classmethod
+    def _normalize_live_item(cls, item, media_type=None):
+        if not isinstance(item, dict):
+            return None
+        kind = media_type or item.get("media_type")
+        if kind not in {"movie", "tv"}:
+            return None
+        tmdb_id = normalize_tmdb_id(item.get("id"))
+        title = item.get("title") if kind == "movie" else item.get("name")
+        if tmdb_id is None or not isinstance(title, str) or not title.strip():
+            return None
+        release_date = (
+            item.get("release_date") if kind == "movie" else item.get("first_air_date")
+        )
+        release_date = release_date if isinstance(release_date, str) else ""
+        genre_values = item.get("genres")
+        if isinstance(genre_values, list):
+            genres = [
+                genre["name"].strip()
+                for genre in genre_values
+                if isinstance(genre, dict)
+                and isinstance(genre.get("name"), str)
+                and genre["name"].strip()
+            ]
+        else:
+            genre_ids = item.get("genre_ids")
+            genres = [
+                cls.GENRE_NAMES[genre_id]
+                for genre_id in genre_ids
+                if isinstance(genre_id, int) and genre_id in cls.GENRE_NAMES
+            ] if isinstance(genre_ids, list) else []
+        poster_path = item.get("poster_path")
+        poster_url = tmdb_image_url(poster_path, "w500")
+        year = int(release_date[:4]) if release_date[:4].isdigit() else None
+        rating = item.get("vote_average")
+        return {
+            "movie_id": f"tmdb:{kind}:{tmdb_id}",
+            "tmdb_id": int(tmdb_id),
+            "title": title.strip(),
+            "release_year": year,
+            "year": year,
+            "release_date": release_date or None,
+            "genres": genres,
+            "overview": item.get("overview") if isinstance(item.get("overview"), str) else "",
+            "vote_average": rating if isinstance(rating, (int, float)) else None,
+            "rating": rating if isinstance(rating, (int, float)) else None,
+            "poster_path": poster_path if poster_url else None,
+            "poster_url": poster_url,
+            "media_type": kind,
+            "source": "tmdb_live",
+        }
+
+    def get_live_discover(self, region="IN"):
+        region = region.strip().upper() if isinstance(region, str) else ""
+        if not re.fullmatch(r"[A-Z]{2}", region):
+            raise ValueError("region must be a two-letter country code.")
+        if not self._token:
+            return {"trending": [], "new_movies": [], "new_series": []}
+
+        def fetch_collection(path, params=None):
+            url = f"{TMDB_API_BASE}{path}"
+            if params:
+                url += "?" + urlencode(params)
+            payload, _cacheable = self._request_json(url, strict=True)
+            return self._result_list(payload, path)
+
+        def fetch():
+            trending = fetch_collection("/trending/all/week")
+            movies = fetch_collection("/movie/now_playing", {"region": region})
+            series = fetch_collection("/tv/on_the_air")
+            return {
+                "trending": [
+                    normalized for item in trending
+                    if (normalized := self._normalize_live_item(item)) is not None
+                ][:20],
+                "new_movies": [
+                    normalized for item in movies
+                    if (normalized := self._normalize_live_item(item, "movie")) is not None
+                ][:20],
+                "new_series": [
+                    normalized for item in series
+                    if (normalized := self._normalize_live_item(item, "tv")) is not None
+                ][:20],
+            }
+
+        return self._cached_lookup(
+            f"live-discover:{region}",
+            fetch,
+            self.LIVE_CACHE_TTL_SECONDS,
+        )
+
+    def search_tmdb_live(self, query):
+        query = query.strip() if isinstance(query, str) else ""
+        if not query:
+            raise ValueError("A non-empty TMDB search query is required.")
+        if len(query) > 100:
+            raise ValueError("TMDB search query must be 100 characters or fewer.")
+        if not self._token:
+            return []
+
+        def fetch():
+            url = f"{TMDB_API_BASE}/search/multi?" + urlencode({
+                "query": query,
+                "include_adult": "false",
+                "page": 1,
+            })
+            payload, _cacheable = self._request_json(url, strict=True)
+            results = self._result_list(payload, "/search/multi")
+            return [
+                normalized for item in results
+                if isinstance(item, dict)
+                and item.get("media_type") in {"movie", "tv"}
+                and (normalized := self._normalize_live_item(item)) is not None
+            ][:20]
+
+        return self._cached_lookup(
+            f"live-search:{query.casefold()}",
+            fetch,
+            self.LIVE_CACHE_TTL_SECONDS,
+        )
+
+    def get_tmdb_full_metadata(self, tmdb_id, media_type):
+        tmdb_id = normalize_tmdb_id(tmdb_id)
+        media_type = self._normalize_media_type(media_type)
+        if tmdb_id is None:
+            raise ValueError("A valid TMDB ID is required.")
+        if not self._token:
+            return None
+
+        def names(items, field="name"):
+            return [
+                item[field].strip()
+                for item in items
+                if isinstance(item, dict)
+                and isinstance(item.get(field), str)
+                and item[field].strip()
+            ]
+
+        def fetch():
+            url = f"{TMDB_API_BASE}/{media_type}/{tmdb_id}?" + urlencode({
+                "append_to_response": "credits,keywords",
+            })
+            data, _cacheable = self._request_json(url, strict=True)
+            if data is None:
+                return None
+            credits = data.get("credits")
+            credits = credits if isinstance(credits, dict) else {}
+            cast = credits.get("cast")
+            crew = credits.get("crew")
+            cast = cast if isinstance(cast, list) else []
+            crew = crew if isinstance(crew, list) else []
+            keyword_data = data.get("keywords")
+            keyword_key = "keywords" if media_type == "movie" else "results"
+            keywords = keyword_data.get(keyword_key) if isinstance(keyword_data, dict) else []
+            keywords = keywords if isinstance(keywords, list) else []
+            genres = data.get("genres")
+            genres = genres if isinstance(genres, list) else []
+            spoken = data.get("spoken_languages")
+            spoken = spoken if isinstance(spoken, list) else []
+            title_key = "title" if media_type == "movie" else "name"
+            original_title_key = "original_title" if media_type == "movie" else "original_name"
+            date_key = "release_date" if media_type == "movie" else "first_air_date"
+            title = data.get(title_key)
+            if not isinstance(title, str) or not title.strip():
+                return None
+            release_date = data.get(date_key)
+            release_date = release_date if isinstance(release_date, str) else ""
+            year = int(release_date[:4]) if release_date[:4].isdigit() else None
+            genre_names = names(genres)
+            keyword_names = names(keywords)
+            directors = [
+                item["name"].strip()
+                for item in crew
+                if isinstance(item, dict)
+                and item.get("job") in {"Director", "Creator"}
+                and isinstance(item.get("name"), str)
+                and item["name"].strip()
+            ]
+            if media_type == "tv":
+                creators = data.get("created_by")
+                if isinstance(creators, list):
+                    for creator in creators:
+                        if (
+                            isinstance(creator, dict)
+                            and isinstance(creator.get("name"), str)
+                            and creator["name"].strip()
+                            and creator["name"].strip() not in directors
+                        ):
+                            directors.append(creator["name"].strip())
+            cast_names = names(cast[:10])
+            overview = data.get("overview") if isinstance(data.get("overview"), str) else ""
+            tagline = data.get("tagline") if isinstance(data.get("tagline"), str) else ""
+            soup = " ".join(value for value in [overview, tagline] if value).strip()
+            poster_path = data.get("poster_path")
+            backdrop_path = data.get("backdrop_path")
+            rating = data.get("vote_average")
+            original_language = data.get("original_language")
+            language_names = names(spoken, "english_name")
+            primary_language = next(
+                (
+                    item["english_name"] for item in spoken
+                    if isinstance(item, dict)
+                    and item.get("iso_639_1") == original_language
+                    and isinstance(item.get("english_name"), str)
+                    and item["english_name"].strip()
+                ),
+                language_names[0] if language_names else None,
+            )
+            return {
+                "movie_id": f"tmdb:{media_type}:{tmdb_id}",
+                "tmdb_id": int(tmdb_id),
+                "title": title.strip(),
+                "original_title": data.get(original_title_key),
+                "media_type": media_type,
+                "release_year": year,
+                "year": year,
+                "release_date": release_date or None,
+                "runtime": data.get("runtime") if isinstance(data.get("runtime"), int) else None,
+                "number_of_seasons": data.get("number_of_seasons"),
+                "number_of_episodes": data.get("number_of_episodes"),
+                "genres": genre_names,
+                "keywords": keyword_names,
+                "overview": overview,
+                "tagline": tagline,
+                "director": directors[0] if directors else None,
+                "directors": directors,
+                "cast": cast_names,
+                "languages": language_names,
+                "primary_language": primary_language,
+                "vote_average": rating if isinstance(rating, (int, float)) else None,
+                "rating": rating if isinstance(rating, (int, float)) else None,
+                "votes": data.get("vote_count") if isinstance(data.get("vote_count"), int) else None,
+                "poster_path": poster_path if tmdb_image_url(poster_path, "w500") else None,
+                "backdrop_path": backdrop_path if tmdb_image_url(backdrop_path, "w1280") else None,
+                "poster_url": tmdb_image_url(poster_path, "w500"),
+                "backdrop_url": tmdb_image_url(backdrop_path, "w1280"),
+                "metadata_soup": soup,
+                "source": "tmdb_live",
+            }
+
+        return self._cached_lookup(
+            f"full-metadata:{media_type}:{tmdb_id}",
+            fetch,
+            self.LIVE_CACHE_TTL_SECONDS,
+        )
 
     def search_movies(self, query, limit=8):
         """Search TMDB by title and cache the small result set."""

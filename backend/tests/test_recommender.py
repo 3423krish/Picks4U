@@ -43,7 +43,7 @@ class RecommenderIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(
             results["Movie_ID"].head(3).tolist(),
-            ["tmdb:54138", "imdb:tt1349460", "tmdb:13475"],
+            ["tmdb:83533", "tmdb:76600", "tmdb:54138"],
         )
 
     def test_sparse_low_vote_romance_records_do_not_dominate(self):
@@ -120,6 +120,167 @@ class RecommenderIntegrationTests(unittest.TestCase):
             with self.subTest(offset=offset):
                 response = self.client.get(f"/api/movies/search?q=a&offset={offset}")
                 self.assertEqual(response.status_code, 400)
+
+    def test_live_discovery_hybrid_search_and_live_title_routes(self):
+        source_index = self.recommender.find_movie("3 Idiots", year=2009)
+        source = self.recommender.m.iloc[source_index]
+        recommendations = self.recommender.recommend_by_movie_id(
+            "tv:21561",
+            n=1,
+            language_mode="ignore",
+            media_type="tv",
+            verbose=False,
+        )
+        metadata = {
+            "movie_id": "tmdb:tv:777",
+            "tmdb_id": 777,
+            "title": "Live Series",
+            "year": 2024,
+            "release_year": 2024,
+            "media_type": "tv",
+            "genres": ["Drama"],
+            "keywords": ["family"],
+            "overview": "A story about a family.",
+            "metadata_soup": "Live Series Drama family A story about a family.",
+            "source": "tmdb_live",
+        }
+
+        class LiveTMDBService(OfflineTMDBService):
+            configured = True
+
+            def get_live_discover(self, region="IN"):
+                return {
+                    "trending": [{
+                        "movie_id": "tmdb:movie:777",
+                        "tmdb_id": 777,
+                        "title": "Trending Film",
+                        "year": 2026,
+                        "genres": ["Drama"],
+                        "media_type": "movie",
+                        "source": "tmdb_live",
+                    }],
+                    "new_movies": [],
+                    "new_series": [],
+                }
+
+            def search_tmdb_live(self, _query):
+                return [
+                    {
+                        "movie_id": f"tmdb:movie:{source.tmdb_id}",
+                        "tmdb_id": int(source.tmdb_id),
+                        "title": source.title,
+                        "release_year": int(source.year),
+                        "year": int(source.year),
+                        "genres": source.genres,
+                        "overview": source.overview,
+                        "vote_average": 7.0,
+                        "rating": 7.0,
+                        "poster_path": None,
+                        "poster_url": None,
+                        "media_type": "movie",
+                        "source": "tmdb_live",
+                    },
+                    {
+                        "movie_id": "tmdb:tv:777",
+                        "tmdb_id": 777,
+                        "title": "Live Series",
+                        "release_year": 2024,
+                        "year": 2024,
+                        "genres": ["Drama"],
+                        "overview": "A story about a family.",
+                        "vote_average": 7.5,
+                        "rating": 7.5,
+                        "poster_path": None,
+                        "poster_url": None,
+                        "media_type": "tv",
+                        "source": "tmdb_live",
+                    },
+                ]
+
+            def get_tmdb_full_metadata(self, _tmdb_id, _media_type):
+                return metadata
+
+        client = create_app(
+            self.recommender,
+            tmdb_service=LiveTMDBService(),
+        ).test_client()
+
+        discover = client.get("/api/live-discover")
+        self.assertEqual(discover.status_code, 200)
+        self.assertEqual(discover.json["trending"][0]["source"], "tmdb_live")
+
+        search = client.get(
+            "/api/movies",
+            query_string={
+                "q": "3 Idiots",
+                "field": "title",
+                "media_type": "all",
+            },
+        )
+        self.assertEqual(search.status_code, 200)
+        self.assertEqual(
+            sum(movie["tmdb_id"] == str(int(source.tmdb_id)) for movie in search.json["movies"]),
+            1,
+        )
+        self.assertIn("tmdb:tv:777", {
+            movie["movie_id"] for movie in search.json["movies"]
+        })
+
+        details = client.get("/api/movie/tmdb:tv:777")
+        self.assertEqual(details.status_code, 200)
+        self.assertEqual(details.json["source"], "tmdb_live")
+
+        with patch.object(
+            self.recommender,
+            "recommend_by_metadata",
+            return_value=recommendations,
+        ) as recommend_by_metadata:
+            response = client.post(
+                "/api/recommend",
+                json={
+                    "movie_id": "tmdb:tv:777",
+                    "n": 1,
+                    "media_type": "same",
+                    "language_mode": "ignore",
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json["recommendations"]), 1)
+        self.assertEqual(
+            recommend_by_metadata.call_args.kwargs["media_type"],
+            "tv",
+        )
+
+    def test_live_metadata_recommendations_use_catalogue_mmr(self):
+        results = self.recommender.recommend_by_metadata(
+            {
+                "title": "Some Live Series",
+                "year": 2024,
+                "media_type": "tv",
+                "genres": ["Drama"],
+                "keywords": ["family", "mystery"],
+                "overview": "A family discovers secrets in a quiet town.",
+                "tagline": "Everything is connected.",
+                "cast": ["New Actor"],
+                "directors": ["New Creator"],
+                "metadata_soup": (
+                    "A family discovers secrets in a quiet town. Everything is connected."
+                ),
+            },
+            n=3,
+            language_mode="ignore",
+            diversify=True,
+            media_type="same",
+        )
+
+        self.assertEqual(len(results), 3)
+        self.assertEqual(results["Movie_ID"].nunique(), 3)
+        self.assertTrue(all(
+            self.recommender.m.iloc[
+                self.recommender.id_to_index[movie_id]
+            ].media_type == "tv"
+            for movie_id in results["Movie_ID"]
+        ))
 
     def test_api_movie_search_filters_by_cast_and_director(self):
         def find_unique_person(column):

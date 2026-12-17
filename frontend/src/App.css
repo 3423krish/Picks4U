@@ -940,6 +940,72 @@
   margin: 0 auto;
 }
 
+.live-discovery {
+  padding-bottom: 42px;
+}
+
+.live-shelf {
+  padding: 26px 0 34px;
+  border-top: 1px solid var(--border-normal);
+}
+
+.live-shelf__heading {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 20px;
+}
+
+.live-shelf__heading h2 {
+  margin: 8px 0 0;
+  color: var(--text-primary);
+  font-family: var(--font-display);
+  font-size: clamp(26px, 3vw, 36px);
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.live-shelf__source {
+  padding: 6px 10px;
+  border: 1px solid var(--border-gold);
+  border-radius: 999px;
+  color: var(--gold-champagne);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1.1px;
+  white-space: nowrap;
+}
+
+.live-shelf__group + .live-shelf__group {
+  margin-top: 28px;
+}
+
+.live-shelf__group h3 {
+  margin: 0 0 14px;
+  color: var(--gold-pale);
+  font-family: var(--font-display);
+  font-size: 21px;
+  font-weight: 500;
+}
+
+.live-shelf__track {
+  overflow-x: auto;
+  padding: 2px 2px 16px;
+  overscroll-behavior-x: contain;
+  scrollbar-color: var(--gold-muted) var(--surface-card);
+  scrollbar-width: thin;
+}
+
+.live-shelf__track .movie-grid {
+  width: max-content;
+  grid-auto-columns: minmax(170px, 190px);
+  grid-auto-flow: column;
+  grid-template-columns: none;
+  grid-template-rows: 1fr;
+  gap: 16px;
+}
+
 .discover-section {
   padding: 76px 0 85px;
   scroll-margin-top: 100px;

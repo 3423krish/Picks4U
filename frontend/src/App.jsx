@@ -11,7 +11,7 @@ import RecommendationControls from './components/RecommendationControls.jsx'
 import SuggestionModal from './components/SuggestionModal.jsx'
 import AdminLinkModal from './components/AdminLinkModal.jsx'
 import { useUserMovies } from './context/AuthContext.jsx'
-import { getMovieDetails, getRecommendations, searchMovies } from './services/api.js'
+import { getLiveDiscover, getMovieDetails, getRecommendations, searchMovies } from './services/api.js'
 import { useDebounce } from './hooks/useDebounce.js'
 
 const MOVIE_SEARCH_PAGE_SIZE = 20
@@ -90,6 +90,15 @@ function App() {
     error: '',
   })
   const [searchAttempt, setSearchAttempt] = useState(0)
+  const [liveDiscoverAttempt, setLiveDiscoverAttempt] = useState(0)
+  const [liveDiscover, setLiveDiscover] = useState({
+    status: 'loading',
+    available: false,
+    trending: [],
+    new_movies: [],
+    new_series: [],
+    error: '',
+  })
   const [searchField, setSearchField] = useState('all')
   const [hasMoreMovies, setHasMoreMovies] = useState(false)
   const [nextMoviesOffset, setNextMoviesOffset] = useState(0)
@@ -171,6 +180,24 @@ function App() {
     fetch('/api/health', { method: 'GET', cache: 'no-store' })
       .catch((error) => console.warn('Backend wake-up ping failed.', error))
   }, [])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    getLiveDiscover(controller.signal)
+      .then((data) => {
+        setLiveDiscover({ ...data, status: 'success', error: '' })
+      })
+      .catch((error) => {
+        if (error.name !== 'AbortError') {
+          setLiveDiscover((current) => ({
+            ...current,
+            status: 'error',
+            error: error.message,
+          }))
+        }
+      })
+    return () => controller.abort()
+  }, [liveDiscoverAttempt])
 
   function handleAdminLinkSuccess(url) {
     const nextUrl = typeof url === 'string' ? url : ''
@@ -512,7 +539,7 @@ function App() {
                     ? 'Find your next watch'
                     : 'Find your kind of movie'}
               </h2>
-              <p>Search the catalogue by title and choose a {mediaType === 'tv' ? 'series' : mediaType === 'all' ? 'title' : 'film'} to explore.</p>
+              <p>Search the catalogue and live TMDB titles by title to choose a {mediaType === 'tv' ? 'series' : mediaType === 'all' ? 'title' : 'film'} to explore.</p>
             </div>
             <div className="section-heading__tools">
               <MediaTypeSwitcher mediaType={mediaType} onChange={handleMediaTypeChange} />
@@ -535,7 +562,7 @@ function App() {
               ref={homeSearchInputRef}
               type="search"
               aria-label={searchField === 'all' ? 'Search titles, cast, and directors' : `Search by ${searchField}`}
-              placeholder={searchField === 'all' ? 'Search the catalogue by title…' : `Search by ${searchField}...`}
+              placeholder={searchField === 'all' ? 'Search the catalogue and live titles…' : `Search by ${searchField}...`}
               autoComplete="off"
               value={query}
               onChange={(event) => handleSearchQueryChange(event.target.value)}
@@ -587,6 +614,70 @@ function App() {
             </div>
           )}
         </section>
+
+        {!normalizedQuery && !selectedId && (
+          <section className="content-section live-discovery" aria-label="Live TMDB discovery">
+            {liveDiscover.status === 'loading' && (
+              <StatusMessage kind="loading" title="Loading what’s popular">
+                Bringing in live trending and recently released titles…
+              </StatusMessage>
+            )}
+            {liveDiscover.status === 'error' && (
+              <StatusMessage
+                kind="error"
+                title="Live discovery could not be loaded"
+                onRetry={() => setLiveDiscoverAttempt((attempt) => attempt + 1)}
+              >
+                {liveDiscover.error}
+              </StatusMessage>
+            )}
+            {liveDiscover.status === 'success' && liveDiscover.available && (
+              <>
+                {liveDiscover.trending.length > 0 && (
+                  <section className="live-shelf" aria-labelledby="trending-title">
+                    <div className="live-shelf__heading">
+                      <div>
+                        <span className="eyebrow">WHAT EVERYONE IS WATCHING</span>
+                        <h2 id="trending-title">Trending Now</h2>
+                      </div>
+                      <span className="live-shelf__source">LIVE FROM TMDB</span>
+                    </div>
+                    <div className="live-shelf__track">
+                      <MovieGrid movies={liveDiscover.trending} onSelect={handleSelectMovie} />
+                    </div>
+                  </section>
+                )}
+                {(liveDiscover.new_movies.length > 0 || liveDiscover.new_series.length > 0) && (
+                  <section className="live-shelf" aria-labelledby="new-releases-title">
+                    <div className="live-shelf__heading">
+                      <div>
+                        <span className="eyebrow">FRESH STORIES TO EXPLORE</span>
+                        <h2 id="new-releases-title">New Movies &amp; Web Series</h2>
+                      </div>
+                      <span className="live-shelf__source">LIVE FROM TMDB</span>
+                    </div>
+                    {liveDiscover.new_movies.length > 0 && (
+                      <div className="live-shelf__group">
+                        <h3>Now Playing</h3>
+                        <div className="live-shelf__track">
+                          <MovieGrid movies={liveDiscover.new_movies} onSelect={handleSelectMovie} />
+                        </div>
+                      </div>
+                    )}
+                    {liveDiscover.new_series.length > 0 && (
+                      <div className="live-shelf__group">
+                        <h3>On the Air</h3>
+                        <div className="live-shelf__track">
+                          <MovieGrid movies={liveDiscover.new_series} onSelect={handleSelectMovie} />
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                )}
+              </>
+            )}
+          </section>
+        )}
 
         {selectedId && (
           <section className="content-section details-section" id="movie-details" ref={detailsRef}>
