@@ -216,12 +216,15 @@ def _error(message, status):
     return jsonify({"error": message}), status
 
 
-def _live_movie_identity(movie_id):
-    match = re.fullmatch(r"tmdb:(movie|tv):(\d+)", movie_id)
+def _live_movie_identity(movie_id, media_type=None):
+    match = re.fullmatch(r"tmdb:(?:(movie|tv):)?(\d+)", movie_id)
     if not match:
         return None
+    resolved_media_type = match.group(1) or media_type
+    if resolved_media_type not in {"movie", "tv"}:
+        return None
     tmdb_id = normalize_tmdb_id(match.group(2))
-    return (tmdb_id, match.group(1)) if tmdb_id else None
+    return (tmdb_id, resolved_media_type) if tmdb_id else None
 
 
 def _normalized_title_year(title, year):
@@ -518,7 +521,10 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         engine = current_app.config["MOVIE_RECOMMENDER"]
         index = engine.id_to_index.get(movie_id)
         if index is None:
-            live_identity = _live_movie_identity(movie_id)
+            live_identity = _live_movie_identity(
+                movie_id,
+                request.args.get("media_type"),
+            )
             if live_identity is None:
                 return _error(f"Movie '{movie_id}' was not found.", 404)
             service = current_app.config["TMDB_SERVICE"]
@@ -550,8 +556,23 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         engine = current_app.config["MOVIE_RECOMMENDER"]
         index = engine.id_to_index.get(movie_id)
         if index is None:
-            return _error(f"Movie '{movie_id}' was not found.", 404)
-        movie = engine.m.iloc[index]
+            live_identity = _live_movie_identity(
+                movie_id,
+                request.args.get("media_type"),
+            )
+            if live_identity is None:
+                return _error(f"Movie '{movie_id}' was not found.", 404)
+            tmdb_service = current_app.config["TMDB_SERVICE"]
+            if not getattr(tmdb_service, "configured", False):
+                return _error("TMDB lookup is not configured.", 503)
+            try:
+                movie = tmdb_service.get_tmdb_full_metadata(*live_identity)
+            except TMDBServiceError as error:
+                return _error(str(error), error.status_code)
+            if movie is None:
+                return _error("TMDB title details were not found.", 404)
+        else:
+            movie = engine.m.iloc[index]
         try:
             songs = current_app.config["SOUNDTRACK_SERVICE"].get_movie_songs(
                 movie_id,
@@ -608,7 +629,10 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         engine = current_app.config["MOVIE_RECOMMENDER"]
         live_metadata = None
         if movie_id not in engine.id_to_index:
-            live_identity = _live_movie_identity(movie_id)
+            live_identity = _live_movie_identity(
+                movie_id,
+                payload.get("seed_media_type"),
+            )
             if live_identity is None:
                 return _error(f"Movie '{movie_id}' was not found.", 404)
             service = current_app.config["TMDB_SERVICE"]

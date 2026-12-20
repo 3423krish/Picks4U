@@ -687,7 +687,7 @@ class TMDBService:
         year = int(release_date[:4]) if release_date[:4].isdigit() else None
         rating = item.get("vote_average")
         return {
-            "movie_id": f"tmdb:{kind}:{tmdb_id}",
+            "movie_id": f"tmdb:{tmdb_id}",
             "tmdb_id": int(tmdb_id),
             "title": title.strip(),
             "release_year": year,
@@ -860,7 +860,7 @@ class TMDBService:
                 language_names[0] if language_names else None,
             )
             return {
-                "movie_id": f"tmdb:{media_type}:{tmdb_id}",
+                "movie_id": f"tmdb:{tmdb_id}",
                 "tmdb_id": int(tmdb_id),
                 "title": title.strip(),
                 "original_title": data.get(original_title_key),

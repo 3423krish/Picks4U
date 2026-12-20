@@ -105,6 +105,7 @@ function App() {
   const [isLoadingMoreMovies, setIsLoadingMoreMovies] = useState(false)
   const [loadMoreMoviesError, setLoadMoreMoviesError] = useState('')
   const [selectedId, setSelectedId] = useState('')
+  const [selectedMediaType, setSelectedMediaType] = useState('movie')
   const [detailsResult, setDetailsResult] = useState({
     movieId: '',
     attempt: -1,
@@ -276,7 +277,7 @@ function App() {
 
     const controller = new AbortController()
 
-    getMovieDetails(selectedId, controller.signal)
+    getMovieDetails(selectedId, controller.signal, selectedMediaType)
       .then((details) => {
         setDetailsResult({
           movieId: selectedId,
@@ -299,7 +300,7 @@ function App() {
       })
 
     return () => controller.abort()
-  }, [selectedId, detailsAttempt])
+  }, [selectedId, selectedMediaType, detailsAttempt])
 
   useEffect(() => {
     const pendingVersion = pendingDetailsScrollRef.current
@@ -321,11 +322,13 @@ function App() {
     const seedMediaType = selectedMediaType
       ?? selectedSeed?.media_type
       ?? selectedSeed?.Media_Type
+    const resolvedSeedMediaType = seedMediaType === 'tv' ? 'tv' : 'movie'
     setRecommendMediaType(mediaType === 'all'
       ? 'all'
       : seedMediaType === 'tv' || seedMediaType === 'movie'
         ? seedMediaType
         : mediaType)
+    setSelectedMediaType(resolvedSeedMediaType)
     setLibraryOpen(false)
     recommendationAttemptRef.current += 1
     const nextVersion = selectionVersionRef.current + 1
@@ -449,6 +452,7 @@ function App() {
         ...(languages.length ? { languages } : {}),
         language_balance: languages.length > 1 && balanceLanguages,
         media_type: recommendationMediaType,
+        seed_media_type: movie.media_type,
       })
       if (attempt !== recommendationAttemptRef.current) return
       setRecommendations(results)

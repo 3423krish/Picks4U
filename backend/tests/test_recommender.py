@@ -132,7 +132,7 @@ class RecommenderIntegrationTests(unittest.TestCase):
             verbose=False,
         )
         metadata = {
-            "movie_id": "tmdb:tv:777",
+            "movie_id": "tmdb:777",
             "tmdb_id": 777,
             "title": "Live Series",
             "year": 2024,
@@ -151,7 +151,7 @@ class RecommenderIntegrationTests(unittest.TestCase):
             def get_live_discover(self, region="IN"):
                 return {
                     "trending": [{
-                        "movie_id": "tmdb:movie:777",
+                        "movie_id": "tmdb:777",
                         "tmdb_id": 777,
                         "title": "Trending Film",
                         "year": 2026,
@@ -166,7 +166,7 @@ class RecommenderIntegrationTests(unittest.TestCase):
             def search_tmdb_live(self, _query):
                 return [
                     {
-                        "movie_id": f"tmdb:movie:{source.tmdb_id}",
+                        "movie_id": f"tmdb:{source.tmdb_id}",
                         "tmdb_id": int(source.tmdb_id),
                         "title": source.title,
                         "release_year": int(source.year),
@@ -181,7 +181,7 @@ class RecommenderIntegrationTests(unittest.TestCase):
                         "source": "tmdb_live",
                     },
                     {
-                        "movie_id": "tmdb:tv:777",
+                        "movie_id": "tmdb:777",
                         "tmdb_id": 777,
                         "title": "Live Series",
                         "release_year": 2024,
@@ -222,11 +222,11 @@ class RecommenderIntegrationTests(unittest.TestCase):
             sum(movie["tmdb_id"] == str(int(source.tmdb_id)) for movie in search.json["movies"]),
             1,
         )
-        self.assertIn("tmdb:tv:777", {
+        self.assertIn("tmdb:777", {
             movie["movie_id"] for movie in search.json["movies"]
         })
 
-        details = client.get("/api/movie/tmdb:tv:777")
+        details = client.get("/api/movie/tmdb:777?media_type=tv")
         self.assertEqual(details.status_code, 200)
         self.assertEqual(details.json["source"], "tmdb_live")
 
@@ -238,9 +238,10 @@ class RecommenderIntegrationTests(unittest.TestCase):
             response = client.post(
                 "/api/recommend",
                 json={
-                    "movie_id": "tmdb:tv:777",
+                    "movie_id": "tmdb:777",
                     "n": 1,
                     "media_type": "same",
+                    "seed_media_type": "tv",
                     "language_mode": "ignore",
                 },
             )
@@ -249,6 +250,27 @@ class RecommenderIntegrationTests(unittest.TestCase):
         self.assertEqual(
             recommend_by_metadata.call_args.kwargs["media_type"],
             "tv",
+        )
+
+        class CaptureSoundtrackService:
+            def __init__(self):
+                self.lookup = None
+
+            def get_movie_songs(self, movie_id, title, year=None, media_type="movie"):
+                self.lookup = (movie_id, title, year, media_type)
+                return {"movie_id": movie_id, "album": None, "tracks": []}
+
+        soundtrack = CaptureSoundtrackService()
+        songs_client = create_app(
+            self.recommender,
+            tmdb_service=LiveTMDBService(),
+            soundtrack_service=soundtrack,
+        ).test_client()
+        songs = songs_client.get("/api/movie/tmdb:777/songs?media_type=tv")
+        self.assertEqual(songs.status_code, 200)
+        self.assertEqual(
+            soundtrack.lookup,
+            ("tmdb:777", "Live Series", 2024, "tv"),
         )
 
     def test_live_metadata_recommendations_use_catalogue_mmr(self):

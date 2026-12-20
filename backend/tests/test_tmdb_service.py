@@ -86,6 +86,7 @@ class TMDBServiceTests(unittest.TestCase):
             cached = service.get_live_discover()
 
         self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(results["trending"][0]["movie_id"], "tmdb:101")
         self.assertEqual(
             [urlsplit(call.args[0].full_url).path for call in fetch.call_args_list],
             [
@@ -177,7 +178,7 @@ class TMDBServiceTests(unittest.TestCase):
             details = service.get_tmdb_full_metadata(2, "tv")
 
         self.assertEqual(len(results), 1)
-        self.assertEqual(results[0]["movie_id"], "tmdb:tv:2")
+        self.assertEqual(results[0]["movie_id"], "tmdb:2")
         self.assertEqual(results[0]["source"], "tmdb_live")
         self.assertEqual(details["media_type"], "tv")
         self.assertEqual(details["director"], "Series Creator")

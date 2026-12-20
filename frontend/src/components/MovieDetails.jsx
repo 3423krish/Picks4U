@@ -31,7 +31,7 @@ function MovieDetails({ movie, customActionUrl = '' }) {
     if (!isSeries || !movie.movie_id) return undefined
 
     const controller = new AbortController()
-    getMovieSongs(movie.movie_id, controller.signal)
+    getMovieSongs(movie.movie_id, controller.signal, movie.media_type)
       .then((data) => {
         setSeriesSongsLookup({
           movieId: movie.movie_id,

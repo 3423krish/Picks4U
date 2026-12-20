@@ -120,16 +120,18 @@ export async function getLiveDiscover(signal) {
   return payload
 }
 
-export async function getMovieDetails(movieId, signal) {
-  const payload = await request(`/movie/${encodeURIComponent(movieId)}`, { signal })
+export async function getMovieDetails(movieId, signal, mediaType) {
+  const params = mediaType ? `?media_type=${encodeURIComponent(mediaType)}` : ''
+  const payload = await request(`/movie/${encodeURIComponent(movieId)}${params}`, { signal })
   if (typeof payload.movie_id !== 'string' || typeof payload.title !== 'string') {
     throw new Error('Movie details were not in the expected format.')
   }
   return payload
 }
 
-export async function getMovieSongs(movieId, signal) {
-  const payload = await request(`/movie/${encodeURIComponent(movieId)}/songs`, { signal })
+export async function getMovieSongs(movieId, signal, mediaType) {
+  const params = mediaType ? `?media_type=${encodeURIComponent(mediaType)}` : ''
+  const payload = await request(`/movie/${encodeURIComponent(movieId)}/songs${params}`, { signal })
   if (
     payload.movie_id !== movieId
     || !Array.isArray(payload.tracks)
@@ -143,13 +145,18 @@ export async function getMovieSongs(movieId, signal) {
 }
 
 export async function getRecommendations(movieId, options = {}) {
-  const { media_type: mediaType = 'same', ...recommendationOptions } = options
+  const {
+    media_type: mediaType = 'same',
+    seed_media_type: seedMediaType,
+    ...recommendationOptions
+  } = options
   const payload = await request('/recommend', {
     method: 'POST',
     body: JSON.stringify({
       movie_id: movieId,
       ...recommendationOptions,
       media_type: mediaType,
+      ...(seedMediaType ? { seed_media_type: seedMediaType } : {}),
     }),
   })
   if (!Array.isArray(payload.recommendations)) {

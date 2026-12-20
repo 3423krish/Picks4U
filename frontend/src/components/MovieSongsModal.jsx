@@ -33,7 +33,7 @@ function MovieSongsModal({ movie, initialData = null, onClose }) {
     }
 
     const controller = new AbortController()
-    getMovieSongs(movie.movie_id, controller.signal)
+    getMovieSongs(movie.movie_id, controller.signal, movie.media_type)
       .then((data) => setSongsState({ status: 'success', data, error: '' }))
       .catch((error) => {
         if (error.name !== 'AbortError') {
