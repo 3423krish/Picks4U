@@ -11,15 +11,94 @@ import RecommendationControls from './components/RecommendationControls.jsx'
 import SuggestionModal from './components/SuggestionModal.jsx'
 import AdminLinkModal from './components/AdminLinkModal.jsx'
 import { useUserMovies } from './context/AuthContext.jsx'
-import { getLiveDiscover, getMovieDetails, getRecommendations, searchMovies } from './services/api.js'
+import {
+  getLiveDiscover,
+  getMovieDetails,
+  getRecommendations,
+  getSuggestionJobStatus,
+  searchMovies,
+  submitSuggestion,
+} from './services/api.js'
 import { useDebounce } from './hooks/useDebounce.js'
 
 const MOVIE_SEARCH_PAGE_SIZE = 20
+const SUGGESTION_JOBS_CACHE_KEY = 'picks4u:suggestion-jobs:v1'
 const MEDIA_TYPE_OPTIONS = [
   { value: 'movie', label: 'Movies' },
   { value: 'tv', label: 'Web Series' },
   { value: 'all', label: 'All' },
 ]
+
+function readSuggestionJobs() {
+  try {
+    const saved = window.localStorage.getItem(SUGGESTION_JOBS_CACHE_KEY)
+    if (!saved) return []
+    const jobs = JSON.parse(saved)
+    return Array.isArray(jobs)
+      ? jobs.filter((job) => (
+        job
+        && typeof job.job_id === 'string'
+        && typeof job.title === 'string'
+      )).slice(0, 20)
+      : []
+  } catch (error) {
+    console.warn('Suggestion job status could not be restored.', error)
+    return []
+  }
+}
+
+function SuggestionJobStatus({ jobs, onOpen, onRetry, onDismiss }) {
+  const visibleJobs = jobs.slice(0, 4)
+  if (!visibleJobs.length) return null
+
+  return (
+    <aside
+      className="suggestion-job-status"
+      aria-label="Suggestion status"
+      aria-live="polite"
+    >
+      {visibleJobs.map((job) => (
+        <div className={`suggestion-job suggestion-job--${job.status}`} key={job.job_id}>
+          {job.status === 'processing' && (
+            <span className="suggestion-job__spinner" aria-hidden="true" />
+          )}
+          {job.status === 'completed' && (
+            <span className="suggestion-job__icon" aria-hidden="true">✓</span>
+          )}
+          {job.status === 'failed' && (
+            <span className="suggestion-job__icon" aria-hidden="true">!</span>
+          )}
+          {job.status === 'completed' ? (
+            <button type="button" className="suggestion-job__message" onClick={() => onOpen(job)}>
+              Added {job.title} — thanks for your Suggestion!
+            </button>
+          ) : (
+            <span className="suggestion-job__message">
+              {job.status === 'processing'
+                ? `Adding ${job.title}…`
+                : `Couldn't add ${job.title}. Please try again.`}
+            </span>
+          )}
+          {job.status === 'failed' && (
+            <button type="button" className="suggestion-job__action" onClick={() => onRetry(job)}>
+              Retry
+            </button>
+          )}
+          {job.status !== 'processing' && (
+            <button
+              type="button"
+              className="suggestion-job__dismiss"
+              aria-label={`Dismiss ${job.title} status`}
+              onClick={() => onDismiss(job.job_id)}
+            >
+              ×
+            </button>
+          )}
+        </div>
+      ))}
+    </aside>
+  )
+}
 
 function MediaTypeSwitcher({
   mediaType,
@@ -127,6 +206,7 @@ function App() {
     }
   })
   const [suggestionTitle, setSuggestionTitle] = useState('')
+  const [suggestionJobs, setSuggestionJobs] = useState(readSuggestionJobs)
   const [libraryOpen, setLibraryOpen] = useState(false)
   const [searchNavigationAttempt, setSearchNavigationAttempt] = useState(0)
   const [options, setOptions] = useState({
@@ -150,6 +230,10 @@ function App() {
   const [selectionVersion, setSelectionVersion] = useState(0)
   const selectionVersionRef = useRef(0)
   const pendingDetailsScrollRef = useRef(0)
+  const processingSuggestionJobIds = suggestionJobs
+    .filter((job) => job.status === 'processing')
+    .map((job) => job.job_id)
+    .join(',')
   const normalizedQuery = query.trim()
   const normalizedDebouncedQuery = (immediateSearchQuery || debouncedQuery).trim()
   const isDebouncing = normalizedQuery.length > 0 && normalizedQuery !== normalizedDebouncedQuery
@@ -228,6 +312,60 @@ function App() {
   useEffect(() => {
     if (!user) setLibraryOpen(false)
   }, [user])
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        SUGGESTION_JOBS_CACHE_KEY,
+        JSON.stringify(suggestionJobs.slice(0, 20)),
+      )
+    } catch (error) {
+      console.warn('Suggestion job status could not be saved.', error)
+    }
+  }, [suggestionJobs])
+
+  useEffect(() => {
+    if (!processingSuggestionJobIds) return undefined
+    const jobIds = processingSuggestionJobIds.split(',')
+    let active = true
+    let refreshing = false
+    async function refreshJobStatuses() {
+      if (refreshing) return
+      refreshing = true
+      try {
+        await Promise.all(jobIds.map(async (jobId) => {
+          try {
+            const result = await getSuggestionJobStatus(jobId)
+            if (active) {
+              setSuggestionJobs((current) => current.map((job) => (
+                job.job_id === jobId ? { ...job, ...result } : job
+              )))
+            }
+          } catch (error) {
+            if (active && error.status === 404) {
+              setSuggestionJobs((current) => current.map((job) => (
+                job.job_id === jobId
+                  ? {
+                    ...job,
+                    status: 'failed',
+                    message: 'This addition expired. Please retry it.',
+                  }
+                  : job
+              )))
+            }
+          }
+        }))
+      } finally {
+        refreshing = false
+      }
+    }
+    refreshJobStatuses()
+    const interval = window.setInterval(refreshJobStatuses, 2000)
+    return () => {
+      active = false
+      window.clearInterval(interval)
+    }
+  }, [processingSuggestionJobIds])
 
   useEffect(() => {
     if (!normalizedDebouncedQuery) return undefined
@@ -338,6 +476,53 @@ function App() {
     setSelectedId(movieId)
     setRecommendations([])
     setRecommendationState({ status: 'idle', error: '' })
+  }
+
+  function rememberSuggestionJob(job) {
+    setSuggestionJobs((current) => [
+      job,
+      ...current.filter((item) => item.job_id !== job.job_id),
+    ].slice(0, 20))
+  }
+
+  function openAddedSuggestion(job) {
+    if (!job.movie_id) return
+    setSuggestionOpen(false)
+    handleSelectMovie(job.movie_id, job.media_type)
+    setRecommendMediaType(job.media_type === 'tv' ? 'tv' : 'movie')
+    setRecommendations(job.recommendations || [])
+    setRecommendationState({ status: 'success', error: '' })
+  }
+
+  async function retrySuggestionJob(job) {
+    try {
+      const result = await submitSuggestion({
+        title: job.title,
+        tmdb_id: job.tmdb_id,
+        media_type: job.media_type,
+        autofilled: true,
+      })
+      if (result.status === 'processing') {
+        rememberSuggestionJob({ ...job, ...result })
+      } else if (result.status === 'exists') {
+        rememberSuggestionJob({
+          ...job,
+          status: 'completed',
+          movie_id: result.movie_id,
+          message: result.message,
+        })
+      }
+    } catch (error) {
+      setSuggestionJobs((current) => current.map((item) => (
+        item.job_id === job.job_id
+          ? { ...item, message: error.message || 'Please try again.' }
+          : item
+      )))
+    }
+  }
+
+  function dismissSuggestionJob(jobId) {
+    setSuggestionJobs((current) => current.filter((job) => job.job_id !== jobId))
   }
 
   function handleHomeClick(event) {
@@ -789,6 +974,12 @@ function App() {
           </>
         )}
       </main>
+      <SuggestionJobStatus
+        jobs={suggestionJobs}
+        onOpen={openAddedSuggestion}
+        onRetry={retrySuggestionJob}
+        onDismiss={dismissSuggestionJob}
+      />
       <footer className="site-footer">
         <a className="brand brand--footer" href="#home" aria-label="Picks4U home" onClick={handleHomeClick}><img className="brand-mark" src={imageAssets.logo} alt="" aria-hidden="true" /><span>Picks4U</span></a>
         <span>A better movie night starts with a good match.</span>
@@ -829,6 +1020,7 @@ function App() {
             setSuggestionOpen(false)
             handleSelectMovie(movieId)
           }}
+          onQueued={rememberSuggestionJob}
         />
       )}
       <AuthModal

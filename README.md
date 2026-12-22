@@ -21,8 +21,10 @@ not supply or reorder recommendations.
   recommendation preset, diversity, and quality weight.
 - Select multiple target languages and optionally balance results among them.
 - Read the recommender's `Why` explanation when returned.
-- Suggest a missing movie, optionally fill its details from TMDB, and record
-  the request locally.
+- Keep normal search local-only; look up a missing movie on TMDB only after
+  the user chooses to send a suggestion.
+- Persist an added movie and its transformed feature rows locally, then show
+  five similar catalog titles immediately.
 - Use the application without TMDB credentials; missing artwork falls back to
   the existing branded placeholder.
 - Use a responsive dark, forest-and-gold interface with keyboard-accessible
@@ -104,10 +106,13 @@ and [frontend/package.json](./frontend/package.json). The frontend lockfile is
    diversification behavior. Existing single-movie recommendation behavior
    remains the default; optional multi-language selection and balancing are
    additional request options.
-4. Flask optionally looks up artwork for only the movies needed for the
-   current search, detail, or recommendation response. TMDB credentials remain
-   on the backend, and returned artwork URLs are not used to compute
-   recommendations.
+4. Normal catalog search reads only the local database/DataFrame. TMDB lookups
+   are limited to explicit suggestion actions, live discovery, and optional
+   detail/recommendation artwork. TMDB credentials remain on the backend.
+5. A selected TMDB movie or series is saved and queued for background
+   processing. The worker validates the metadata, updates the local catalog,
+   and reports progress without holding the suggestion dialog open. A manual
+   suggestion without a TMDB ID follows the local-log/email flow.
 
 ## Recommendation engine
 
@@ -127,6 +132,13 @@ for when the weighted score is normalized.
 
 Year is a separate similarity signal, not a TF-IDF block. Its contribution
 decreases with the distance between release years.
+
+The database build saves these fitted vectorizers to
+`movie_project/data/final/artifacts/feature_vectorizers.pkl`. When upgrading an
+older checkout that does not yet have this artifact, the first on-demand add
+reconstructs the same fitted feature transforms from the loaded catalog and
+saves them for subsequent additions. Each added movie is transformed alone;
+the catalog matrices and feature model are not retrained.
 
 The `preset` changes the relative feature weights. Each row gives the weights
 in this order: genres, keywords, story, cast, director, title, year.
@@ -191,12 +203,15 @@ Movie-Recommendation-System/
 ├── backend/
 │   ├── __init__.py
 │   ├── app.py                 # Flask routes and input validation
+│   ├── catalog_additions.py   # Incremental movie/vector persistence
+│   ├── movie_catalog.py       # TMDB-to-catalogue row mapping
 │   ├── model_loader.py        # Catalogue loading and startup initialization
 │   ├── recommender.py         # Recommendation features and ranking
 │   ├── suggestions.py         # Suggestion validation, storage, notifications
 │   ├── tmdb_service.py        # Artwork and TMDB movie lookup
 │   ├── requirements.txt
 │   └── tests/
+│       ├── test_catalog_additions.py
 │       ├── test_new_features.py
 │       ├── test_recommender.py
 │       ├── test_suggestions.py
@@ -390,8 +405,8 @@ notepad .env
 
 ### Optional TMDB artwork and lookups
 
-Set the TMDB v4 Read Access Token in `.env` if you want live discovery, hybrid
-search, recommendations for new titles, artwork, and suggestion autofill.
+Set the TMDB v4 Read Access Token in `.env` if you want live discovery,
+recommendations for uncatalogued titles, artwork, and suggestion autofill.
 `TMDB_ACCESS_TOKEN` is preferred; the existing `TMDB_READ_ACCESS_TOKEN` name
 remains supported, and `TMDB_API_KEY` is accepted as a v3-key fallback. Replace
 the placeholder with your own credential; leave the settings empty if you do
@@ -404,8 +419,8 @@ TMDB_ACCESS_TOKEN=YOUR_FULL_TMDB_V4_READ_ACCESS_TOKEN
 For best compatibility, use the TMDB **API Read Access Token (v4)** and do not
 include the `Bearer ` prefix; the backend adds it. If you only have a v3 API key,
 set `TMDB_API_KEY` instead. Restart Flask after changing credentials. The
-backend uses an in-memory six-hour cache for live discovery, search, and detail
-metadata; credentials are never sent to the frontend.
+backend caches live discovery and detail metadata; credentials are never sent
+to the frontend.
 
 When a catalogue TMDB ID is missing, artwork lookup can use an exact IMDb ID
 with TMDB's find endpoint; it does not guess by title. Failures or absent
@@ -496,13 +511,14 @@ All routes are served by Flask at `http://127.0.0.1:5000` in local development.
 |---|---|---|
 | `GET` | `/api/health` | Backend, catalogue, and language health |
 | `GET` | `/api/languages` | Catalogue language names and counts |
-| `GET` | `/api/movies/search?q=<title>&media_type=<type>&limit=<n>` | Search movies, series, or both |
+| `GET` | `/api/movies/search?q=<title>&media_type=<type>&limit=<n>` | Search the local catalog only |
 | `GET` | `/api/movies/<movie_id>` | Get a selected movie or series profile |
 | `POST` | `/api/recommend` | Generate recommendations for an exact catalogue ID |
 | `GET` | `/api/recommend/<movie_id>` | Get recommendations with query-string options |
-| `GET` | `/api/tmdb/search?q=<title>` | Search TMDB for a user-submitted movie |
-| `GET` | `/api/tmdb/movie/<int:tmdb_id>` | Fetch TMDB fields used to autofill a suggestion |
-| `POST` | `/api/suggestions` | Validate and store a movie suggestion |
+| `GET` | `/api/tmdb/search?q=<title>` | Search TMDB for movies and series |
+| `GET` | `/api/tmdb/movie/<int:tmdb_id>?media_type=<movie|tv>` | Fetch movie or series details |
+| `POST` | `/api/suggestions` | Queue a selected TMDB title or store a manual suggestion |
+| `GET` | `/api/suggestions/jobs/<job_id>` | Get asynchronous add status |
 
 ### Search and movie IDs
 
@@ -588,8 +604,11 @@ Suggestion requests require a title; other movie details and contact email
 are optional. The endpoint validates and deduplicates submissions, applies a
 process-local limit of five requests per hour and stores records as JSON Lines
 by default under the ignored `movie_project/data/suggestions/` directory.
-The JSON body accepts `title`, `year`, `tmdb_id`, `languages`, `genres`,
+The JSON body accepts `title`, `year`, numeric `tmdb_id`, `media_type`
+(`movie` or `tv`), `languages`, `genres`,
 `director`, `cast`, `overview`, `note`, `contact_email`, and `autofilled`.
+For compatibility, `movie_id` accepts legacy `tmdb:movie:ID` and `tmdb:tv:ID`
+forms; new requests should send numeric `tmdb_id` with `media_type`.
 The title is required and limited to 200 characters; year must be from 1880
 through three years beyond the current year; `tmdb_id` must be positive; and a
 supplied contact address must be valid and no longer than 254 characters.
@@ -607,14 +626,18 @@ Minimal valid request:
 }
 ```
 
-New suggestions return HTTP `201` with `{"status": "received", "emailed": ...}`.
-Already-known TMDB movies and duplicate submissions return a status of
-`exists` or `duplicate`; they are not saved again. Suggestions are saved
-locally even when optional SMTP notification is unavailable or fails.
+Already-catalogued titles return `{"status": "exists", ...}`. A selected TMDB
+title is saved and queued without waiting for the TMDB detail fetch or catalog
+update; the API returns HTTP `202` with `{"status": "processing", "job_id": ...}`.
+Poll the status endpoint for `processing`, `completed`, or `failed`. The frontend
+keeps a status badge while the job runs and lets users open the completed title.
+Adult or incomplete TMDB records are not added. Suggestions without a TMDB ID
+are saved for review and return `{"status": "received", ...}`; email
+notifications run asynchronously.
 
-TMDB search and detail lookups are limited to 60 requests per hour per
-process-local client key. These in-memory limits are not shared across
-multiple server processes.
+Suggestion submissions are limited to five per hour per IP. TMDB search/detail
+lookups are limited to 600 per hour and job-status checks to 120 per minute per
+IP. These in-memory limits are not shared across multiple server processes.
 
 ## Troubleshooting
 

@@ -655,6 +655,8 @@ class TMDBService:
     def _normalize_live_item(cls, item, media_type=None):
         if not isinstance(item, dict):
             return None
+        if item.get("adult") is True:
+            return None
         kind = media_type or item.get("media_type")
         if kind not in {"movie", "tv"}:
             return None
@@ -940,9 +942,10 @@ class TMDBService:
         results = self._cached_lookup(f"search:{query.casefold()}", fetch, 120)
         return results[:limit]
 
-    def get_movie_for_suggestion(self, tmdb_id):
-        """Fetch only the fields needed to prefill a movie suggestion."""
+    def get_movie_for_suggestion(self, tmdb_id, media_type="movie"):
+        """Fetch validated movie or TV metadata for the suggestion flow."""
         tmdb_id = normalize_tmdb_id(tmdb_id)
+        media_type = self._normalize_media_type(media_type)
         if not self._token or tmdb_id is None:
             return None
 
@@ -956,12 +959,14 @@ class TMDBService:
             ]
 
         def fetch():
-            url = f"{TMDB_API_BASE}/movie/{tmdb_id}?" + urlencode(
+            url = f"{TMDB_API_BASE}/{media_type}/{tmdb_id}?" + urlencode(
                 {"append_to_response": "credits,keywords"}
             )
             data, _cacheable = self._request_json(url, strict=True)
             if data is None:
                 return None
+            if data.get("adult") is True:
+                return {"adult": True}
             credits = data.get("credits")
             credits = credits if isinstance(credits, dict) else {}
             crew = credits.get("crew")
@@ -969,7 +974,8 @@ class TMDBService:
             spoken = data.get("spoken_languages")
             genres = data.get("genres")
             keyword_data = data.get("keywords")
-            keywords = keyword_data.get("keywords") if isinstance(keyword_data, dict) else []
+            keyword_key = "keywords" if media_type == "movie" else "results"
+            keywords = keyword_data.get(keyword_key) if isinstance(keyword_data, dict) else []
             crew = crew if isinstance(crew, list) else []
             cast = cast if isinstance(cast, list) else []
             spoken = spoken if isinstance(spoken, list) else []
@@ -989,17 +995,43 @@ class TMDBService:
                 ),
                 language_rows[0]["english_name"] if language_rows else None,
             )
-            release = data.get("release_date")
+            title_key = "title" if media_type == "movie" else "name"
+            original_title_key = "original_title" if media_type == "movie" else "original_name"
+            release_key = "release_date" if media_type == "movie" else "first_air_date"
+            release = data.get(release_key)
             release = release if isinstance(release, str) else ""
+            title = data.get(title_key)
             return {
                 "tmdb_id": int(tmdb_id),
+                "media_type": media_type,
+                "adult": False,
                 "imdb_id": data.get("imdb_id") if isinstance(data.get("imdb_id"), str) else None,
                 "primary_language": primary_language,
-                "title": data.get("title") if isinstance(data.get("title"), str) else None,
-                "original_title": data.get("original_title") if isinstance(data.get("original_title"), str) else None,
+                "title": title if isinstance(title, str) else None,
+                "original_title": (
+                    data.get(original_title_key)
+                    if isinstance(data.get(original_title_key), str)
+                    else None
+                ),
                 "year": int(release[:4]) if release[:4].isdigit() else None,
                 "release_date": release or None,
-                "runtime": data.get("runtime") if isinstance(data.get("runtime"), int) else None,
+                "runtime": (
+                    data.get("runtime")
+                    if isinstance(data.get("runtime"), int)
+                    else next(
+                        (
+                            value for value in (
+                                data.get("episode_run_time")
+                                if isinstance(data.get("episode_run_time"), list)
+                                else []
+                            )
+                            if isinstance(value, int) and value > 0
+                        ),
+                        None,
+                    )
+                ),
+                "number_of_seasons": data.get("number_of_seasons"),
+                "number_of_episodes": data.get("number_of_episodes"),
                 "genres": names(genres),
                 "languages": names(language_rows, "english_name"),
                 "overview": data.get("overview") if isinstance(data.get("overview"), str) else "",
@@ -1008,17 +1040,22 @@ class TMDBService:
                 "directors": [
                     item["name"].strip() for item in crew
                     if isinstance(item, dict)
-                    and item.get("job") == "Director"
+                    and item.get("job") in ({"Director"} if media_type == "movie" else {"Creator"})
                     and isinstance(item.get("name"), str)
                     and item["name"].strip()
-                ],
+                ] + names(data.get("created_by", [])),
                 "cast": names(cast[:10]),
                 "rating": data.get("vote_average") if isinstance(data.get("vote_average"), (int, float)) else None,
                 "votes": data.get("vote_count") if isinstance(data.get("vote_count"), int) else None,
+                "poster_path": data.get("poster_path") if isinstance(data.get("poster_path"), str) else None,
                 "poster_url": tmdb_image_url(data.get("poster_path"), "w342"),
             }
 
-        return self._cached_lookup(f"movie:{tmdb_id}", fetch, self.CACHE_TTL_SECONDS)
+        return self._cached_lookup(
+            f"suggestion:{media_type}:{tmdb_id}",
+            fetch,
+            self.CACHE_TTL_SECONDS,
+        )
 
     def _cached_lookup(self, key, fetch, ttl):
         now = time.monotonic()

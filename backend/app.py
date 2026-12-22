@@ -3,12 +3,17 @@ import logging
 import os
 import re
 import sqlite3
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
 from flask import Flask, current_app, jsonify, request
 
-from .model_loader import load_recommender, resolve_db_path
+from .catalog_additions import add_movie_to_catalogue, recommendations_for_new_movie
+from .model_loader import DEFAULT_ADDED_PATH, load_recommender, resolve_db_path
 from .recommender import LANGUAGE_MODES, PRESETS
 from .suggestions import (
     RateLimiter,
@@ -26,6 +31,143 @@ from .admin_link import (
 )
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _set_catalogue_job(app, job_id, **updates):
+    with app.config["CATALOGUE_JOBS_LOCK"]:
+        job = app.config["CATALOGUE_JOBS"].get(job_id)
+        if job is not None:
+            job.update(updates)
+            job["updated_at"] = time.time()
+        return dict(job) if job is not None else None
+
+
+def _process_catalogue_addition(app, job_id, tmdb_id, media_type, record):
+    try:
+        movie = app.config["TMDB_SERVICE"].get_movie_for_suggestion(
+            tmdb_id,
+            media_type,
+        )
+        if not movie or movie.get("adult") is True:
+            raise ValueError("TMDB did not provide an eligible title.")
+        if (
+            normalize_tmdb_id(movie.get("tmdb_id")) != str(tmdb_id)
+            or movie.get("media_type") != media_type
+            or not isinstance(movie.get("title"), str)
+            or not movie["title"].strip()
+            or not isinstance(movie.get("year"), int)
+            or not any((movie.get("genres"), movie.get("overview"), movie.get("keywords")))
+        ):
+            raise ValueError("TMDB metadata is incomplete or inconsistent.")
+
+        record.update({
+            "title": movie["title"].strip(),
+            "year": movie["year"],
+            "tmdb_id": int(tmdb_id),
+            "media_type": media_type,
+            "languages": movie.get("languages") or [],
+            "genres": movie.get("genres") or [],
+            "director": ", ".join(movie.get("directors") or []),
+            "cast": movie.get("cast") or [],
+            "overview": movie.get("overview") or "",
+            "autofilled": True,
+        })
+        updated_engine, status, movie_id = add_movie_to_catalogue(
+            app.config["MOVIE_RECOMMENDER"],
+            movie,
+            app.config["MOVIE_DB_PATH"],
+            app.config["MOVIE_ADDED_PATH"],
+        )
+        if status == "added":
+            app.config["MOVIE_RECOMMENDER"] = updated_engine
+        recommendations = recommendations_for_new_movie(updated_engine, movie_id)
+        _set_catalogue_job(
+            app,
+            job_id,
+            status="completed",
+            movie_id=movie_id,
+            title=movie["title"],
+            media_type=media_type,
+            recommendations=recommendations,
+            message=f"Added {movie['title']} — thanks for your input!",
+        )
+    except Exception:
+        LOGGER.exception("Could not process TMDB suggestion job %s.", job_id)
+        send_email(record)
+        _set_catalogue_job(
+            app,
+            job_id,
+            status="failed",
+            message="We couldn't add that title right now. Please try again.",
+        )
+
+
+def _log_catalogue_addition_failure(future):
+    if future.cancelled():
+        return
+    error = future.exception()
+    if error is not None:
+        LOGGER.error(
+            "Unexpected error while processing a movie suggestion.",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+
+
+def _queue_catalogue_addition(app, record):
+    key = f"{record['media_type']}:{record['tmdb_id']}"
+    now = time.time()
+    with app.config["CATALOGUE_JOBS_LOCK"]:
+        jobs = app.config["CATALOGUE_JOBS"]
+        expired = [
+            job_id for job_id, job in jobs.items()
+            if job["status"] != "processing" and now - job["updated_at"] > 86400
+        ]
+        for job_id in expired:
+            jobs.pop(job_id, None)
+            for identity, known_job_id in list(app.config["CATALOGUE_JOB_KEYS"].items()):
+                if known_job_id == job_id:
+                    app.config["CATALOGUE_JOB_KEYS"].pop(identity, None)
+        if len(jobs) > 500:
+            for job_id, job in list(jobs.items()):
+                if job["status"] != "processing":
+                    jobs.pop(job_id, None)
+                    if len(jobs) <= 400:
+                        break
+        if sum(job["status"] == "processing" for job in jobs.values()) >= 500:
+            raise RuntimeError("The suggestion queue is full.")
+
+        existing_job_id = app.config["CATALOGUE_JOB_KEYS"].get(key)
+        existing_job = jobs.get(existing_job_id)
+        if existing_job and existing_job["status"] == "processing":
+            return dict(existing_job)
+
+        job_id = uuid.uuid4().hex
+        job = {
+            "job_id": job_id,
+            "status": "processing",
+            "title": record["title"],
+            "tmdb_id": record["tmdb_id"],
+            "media_type": record["media_type"],
+            "created_at": now,
+            "updated_at": now,
+        }
+        jobs[job_id] = job
+        app.config["CATALOGUE_JOB_KEYS"][key] = job_id
+        try:
+            future = app.config["CATALOGUE_EXECUTOR"].submit(
+                _process_catalogue_addition,
+                app,
+                job_id,
+                record["tmdb_id"],
+                record["media_type"],
+                dict(record),
+            )
+        except RuntimeError:
+            jobs.pop(job_id, None)
+            app.config["CATALOGUE_JOB_KEYS"].pop(key, None)
+            raise
+        future.add_done_callback(_log_catalogue_addition_failure)
+        return dict(job)
 
 
 def _rate_limit_from_env(name, default):
@@ -246,15 +388,26 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
     app.config["TMDB_SERVICE"] = tmdb_service if tmdb_service is not None else TMDBService()
     app.config["SUGGESTIONS_LOG"] = suggestions_log
     app.config["MOVIE_DB_PATH"] = resolve_db_path() if recommender is None else None
+    app.config["MOVIE_ADDED_PATH"] = (
+        os.getenv("MOVIE_ADDED_PATH", "").strip() or str(DEFAULT_ADDED_PATH)
+    )
     app.config["SOUNDTRACK_SERVICE"] = (
         soundtrack_service
         if soundtrack_service is not None
         else SoundtrackService(resolve_db_path())
     )
+    app.config["CATALOGUE_EXECUTOR"] = ThreadPoolExecutor(
+        max_workers=1,
+        thread_name_prefix="catalogue-addition",
+    )
+    app.config["CATALOGUE_JOBS"] = {}
+    app.config["CATALOGUE_JOB_KEYS"] = {}
+    app.config["CATALOGUE_JOBS_LOCK"] = threading.Lock()
     suggestion_limiter = RateLimiter(
         limit=_rate_limit_from_env("RATE_LIMIT_SUGGESTIONS_PER_HOUR", 5),
         window=3600,
     )
+    suggestion_status_limiter = RateLimiter(limit=120, window=60)
     recommend_limiter = RateLimiter(
         limit=_rate_limit_from_env("RATE_LIMIT_RECOMMEND_PER_HOUR", 600),
         window=3600,
@@ -382,20 +535,8 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         catalogue = current_app.config["MOVIE_RECOMMENDER"].m
         db_path = current_app.config.get("MOVIE_DB_PATH")
         movie_rows = None
-        local_identity_rows = None
-        local_match_count = None
 
         if db_path is not None and db_path.is_file():
-            local_match_uids = _fts5_search_uids(
-                db_path, query, 5, 0, field, media_type
-            )
-            if local_match_uids is not None:
-                local_match_count = len(local_match_uids)
-                local_identity_rows = [
-                    catalogue.iloc[uid]
-                    for uid in local_match_uids
-                    if 0 <= uid < len(catalogue)
-                ]
             uids = _fts5_search_uids(
                 db_path, query, limit + 1, offset, field, media_type
             )
@@ -421,7 +562,6 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
             matching = catalogue.loc[
                 media_mask & _movie_search_mask(catalogue, query, field)
             ].copy()
-            local_match_count = len(matching)
             matching["_exact_title"] = (
                 matching["title"].fillna("").str.casefold() == query.casefold()
             )
@@ -430,20 +570,15 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                 ascending=[False, False, True],
                 na_position="last",
             )
-            local_identity_rows = [
-                matching.iloc[index]
-                for index in range(min(5, len(matching)))
-            ]
             matching = matching.iloc[offset:offset + limit + 1]
             movie_rows = [movie for _, movie in matching.iterrows()]
 
         has_more = len(movie_rows) > limit
         movie_rows = movie_rows[:limit]
-        artwork = _resolve_artworks_fast(movie_rows, current_app.config["TMDB_SERVICE"])
 
         results = []
-        for movie, movie_artwork in zip(movie_rows, artwork):
-            details = _movie_details(movie, movie_artwork)
+        for movie in movie_rows:
+            details = _movie_details(movie)
             results.append({
                 key: details[key]
                 for key in [
@@ -452,61 +587,6 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                     "poster_url", "media_type", "number_of_seasons",
                 ]
             })
-        service = current_app.config["TMDB_SERVICE"]
-        if (
-            offset == 0
-            and local_match_count is not None
-            and local_match_count < 5
-            and field in {"all", "title"}
-            and getattr(service, "configured", False)
-        ):
-            try:
-                live_results = service.search_tmdb_live(query)
-            except TMDBServiceError as error:
-                LOGGER.warning("Live TMDB search failed for %r: %s", query, error)
-                live_results = []
-            known_tmdb_ids = set()
-            known_title_years = set()
-            for local_movie in local_identity_rows or movie_rows:
-                if local_movie is None:
-                    continue
-                tmdb_id = normalize_tmdb_id(_json_value(local_movie.get("tmdb_id")))
-                if tmdb_id:
-                    known_tmdb_ids.add(tmdb_id)
-                known_title_years.add(_normalized_title_year(
-                    _json_value(local_movie.get("title")),
-                    _json_value(local_movie.get("year")),
-                ))
-            for live_movie in live_results:
-                if media_type != "all" and live_movie["media_type"] != media_type:
-                    continue
-                tmdb_id = normalize_tmdb_id(live_movie.get("tmdb_id"))
-                title_year = _normalized_title_year(
-                    live_movie.get("title"),
-                    live_movie.get("release_year"),
-                )
-                if (
-                    tmdb_id in known_tmdb_ids
-                    or title_year in known_title_years
-                ):
-                    continue
-                results.append({
-                    "movie_id": live_movie["movie_id"],
-                    "title": live_movie["title"],
-                    "year": live_movie["year"],
-                    "release_year": live_movie["release_year"],
-                    "genres": live_movie["genres"],
-                    "overview": live_movie["overview"],
-                    "rating": live_movie["rating"],
-                    "vote_average": live_movie["vote_average"],
-                    "poster_path": live_movie["poster_path"],
-                    "poster_url": live_movie["poster_url"],
-                    "tmdb_id": live_movie["tmdb_id"],
-                    "media_type": live_movie["media_type"],
-                    "source": live_movie["source"],
-                })
-                known_tmdb_ids.add(tmdb_id)
-                known_title_years.add(title_year)
         return jsonify({
             "count": len(results),
             "results": results,
@@ -793,28 +873,70 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         if not service.configured:
             return jsonify({"available": False, "results": []})
         try:
-            results = service.search_movies(query)
+            results = service.search_tmdb_live(query)
         except ValueError as error:
             return _error(str(error), 400)
         except TMDBServiceError as error:
             return _error(str(error), error.status_code)
         return jsonify({"available": True, "results": results})
 
+    @app.route("/api/catalogue/check", methods=["GET"])
+    def check_catalogue_movie():
+        tmdb_id = request.args.get("tmdb_id")
+        title = request.args.get("title", "").strip()
+        if tmdb_id is not None and not re.fullmatch(r"\d{1,20}", tmdb_id):
+            return _error("'tmdb_id' must be a positive integer.", 400)
+        if len(title) > 200:
+            return _error("Title must be 200 characters or fewer.", 400)
+        media_type = request.args.get("media_type")
+        if media_type is not None and media_type not in {"movie", "tv"}:
+            return _error("'media_type' must be 'movie' or 'tv'.", 400)
+        normalized_id = normalize_tmdb_id(tmdb_id)
+        if normalized_id is None and not title:
+            return _error("Enter a movie title or TMDB ID.", 400)
+        engine = current_app.config["MOVIE_RECOMMENDER"]
+        matching = pd.Series(False, index=engine.m.index)
+        if normalized_id is not None:
+            id_matches = engine.m["tmdb_id"].map(normalize_tmdb_id) == normalized_id
+            if media_type is not None:
+                id_matches &= engine.m["media_type"] == media_type
+            matching |= id_matches
+        if title:
+            title_key = _normalized_title_year(title, None)[0]
+            matching |= engine.m["title"].map(
+                lambda value: _normalized_title_year(value, None)[0] == title_key
+            )
+        if matching.any():
+            movie = engine.m.loc[matching].iloc[0]
+            return jsonify({
+                "exists": True,
+                "movie_id": str(movie["movie_id"]),
+                "title": str(movie["title"]),
+            })
+        return jsonify({"exists": False})
+
     @app.route("/api/tmdb/movie/<int:tmdb_id>", methods=["GET"])
     def tmdb_movie(tmdb_id):
         if not lookup_limiter.allow(request.remote_addr or "unknown"):
             return _error("Too many TMDB lookups. Please try again later.", 429)
-        if tmdb_id <= 0:
-            return _error("TMDB movie ID must be positive.", 400)
+        if not 0 < tmdb_id < 10**20:
+            return _error("TMDB ID must be a positive integer.", 400)
+        media_type = request.args.get("media_type", "movie")
+        if media_type not in {"movie", "tv"}:
+            return _error("'media_type' must be 'movie' or 'tv'.", 400)
         service = current_app.config["TMDB_SERVICE"]
         if not service.configured:
             return _error("TMDB lookup is not configured.", 503)
         try:
-            details = service.get_movie_for_suggestion(tmdb_id)
+            details = service.get_movie_for_suggestion(tmdb_id, media_type)
+        except ValueError as error:
+            return _error(str(error), 400)
         except TMDBServiceError as error:
             return _error(str(error), error.status_code)
         if details is None:
-            return _error("Movie details were not found on TMDB.", 404)
+            return _error("Title details were not found on TMDB.", 404)
+        if details.get("adult") is True:
+            return _error("Adult titles cannot be added to Picks4U.", 422)
         return jsonify(details)
 
     @app.route("/api/suggestions", methods=["POST"])
@@ -828,30 +950,89 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
 
         engine = current_app.config["MOVIE_RECOMMENDER"]
         known = engine.m
-        existing = None
+        matching = pd.Series(False, index=known.index)
         if record["tmdb_id"] is not None:
-            matching = known["tmdb_id"].map(normalize_tmdb_id) == str(record["tmdb_id"])
-            if matching.any():
-                existing = known.loc[matching, "movie_id"].iloc[0]
-        if existing is not None:
-            return jsonify({"status": "exists", "movie_id": str(existing)})
+            matching |= (
+                (known["tmdb_id"].map(normalize_tmdb_id) == str(record["tmdb_id"]))
+                & (known["media_type"] == record["media_type"])
+            )
+        title_key = _normalized_title_year(record["title"], None)[0]
+        if title_key:
+            matching |= known["title"].map(
+                lambda value: _normalized_title_year(value, None)[0] == title_key
+            )
+        if matching.any():
+            movie = known.loc[matching].iloc[0]
+            return jsonify({
+                "status": "exists",
+                "movie_id": str(movie["movie_id"]),
+                "title": str(movie["title"]),
+            })
 
-        saved = None
+        if record["tmdb_id"] is not None:
+            service = current_app.config["TMDB_SERVICE"]
+            if not getattr(service, "configured", False):
+                return _error("TMDB lookup is not configured.", 503)
+            try:
+                save_suggestion(record, current_app.config["SUGGESTIONS_LOG"])
+            except (OSError, ValueError, TypeError):
+                LOGGER.exception("Could not queue a TMDB movie suggestion.")
+                return _error(
+                    "We couldn't save your suggestion right now. Please try again later.",
+                    500,
+                )
+            try:
+                job = _queue_catalogue_addition(
+                    current_app._get_current_object(),
+                    record,
+                )
+            except RuntimeError:
+                LOGGER.exception("Could not start background catalog processing.")
+                return _error(
+                    "The title was saved for review, but background processing could not start.",
+                    503,
+                )
+            return jsonify({
+                "status": "processing",
+                "job_id": job["job_id"],
+                "title": record["title"],
+                "tmdb_id": record["tmdb_id"],
+                "media_type": record["media_type"],
+                "message": f"Adding {record['title']} in the background. You can keep browsing.",
+            }), 202
+
         try:
             saved = save_suggestion(record, current_app.config["SUGGESTIONS_LOG"])
-        except OSError:
+        except (OSError, ValueError, TypeError):
             LOGGER.exception("Could not save a movie suggestion.")
+            return _error("The suggestion could not be saved. Please try again later.", 500)
         if saved is False:
-            return jsonify({"status": "duplicate", "message": "A similar suggestion was already received."})
-
-        emailed = send_email(record)
-        if saved is None and not emailed:
-            return _error("The suggestion could not be saved or emailed. Please try again later.", 500)
+            return jsonify({
+                "status": "duplicate",
+                "message": "A similar suggestion was already received.",
+            })
+        try:
+            future = current_app.config["CATALOGUE_EXECUTOR"].submit(send_email, record)
+            future.add_done_callback(_log_catalogue_addition_failure)
+        except RuntimeError:
+            LOGGER.warning("Could not start asynchronous suggestion notification.")
         return jsonify({
             "status": "received",
-            "emailed": emailed,
-            "saved": saved is True,
+            "saved": True,
+            "message": "Thanks for your Suggestion! We'll add this after confirming it.",
         }), 201
+
+    @app.route("/api/suggestions/jobs/<job_id>", methods=["GET"])
+    def suggestion_job_status(job_id):
+        if not suggestion_status_limiter.allow(request.remote_addr or "unknown"):
+            return _error("Too many status checks. Please try again shortly.", 429)
+        if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+            return _error("Suggestion job was not found.", 404)
+        with current_app.config["CATALOGUE_JOBS_LOCK"]:
+            job = current_app.config["CATALOGUE_JOBS"].get(job_id)
+            if job is None:
+                return _error("Suggestion job was not found or has expired.", 404)
+            return jsonify(dict(job))
 
     return app
 

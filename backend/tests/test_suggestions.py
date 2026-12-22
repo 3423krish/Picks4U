@@ -76,6 +76,25 @@ class SuggestionEmailTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             validate_suggestion({"title": "x" * 201})
 
+    def test_suggestion_validates_tmdb_media_type_and_accepts_legacy_ids(self):
+        record = validate_suggestion({
+            "title": "Live series",
+            "movie_id": "tmdb:tv:123",
+        })
+        self.assertEqual((record["tmdb_id"], record["media_type"]), (123, "tv"))
+
+        with self.assertRaises(ValidationError):
+            validate_suggestion({
+                "title": "Bad identity",
+                "tmdb_id": "tmdb:tv:123",
+            })
+        with self.assertRaises(ValidationError):
+            validate_suggestion({
+                "title": "Wrong type",
+                "movie_id": "tmdb:tv:123",
+                "media_type": "movie",
+            })
+
 
 if __name__ == "__main__":
     unittest.main()

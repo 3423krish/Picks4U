@@ -7,10 +7,15 @@ function valueOrNull(value) {
 
 function MovieCard({ movie, variant, onSelect }) {
   const isRecommendation = variant === 'recommendation'
-  const title = isRecommendation ? movie.Title : movie.title
-  const year = isRecommendation ? movie.Year : movie.year
-  const genres = isRecommendation ? movie.Genres?.split(',').map((genre) => genre.trim()).filter(Boolean) : movie.genres
-  const rating = isRecommendation ? movie.Rating : movie.rating
+  const title = isRecommendation ? movie.Title ?? movie.title : movie.title ?? movie.Title
+  const year = isRecommendation ? movie.Year ?? movie.year : movie.year ?? movie.Year
+  const genreValue = isRecommendation ? movie.Genres ?? movie.genres : movie.genres ?? movie.Genres
+  const genres = Array.isArray(genreValue)
+    ? genreValue
+    : typeof genreValue === 'string'
+      ? genreValue.split(',').map((genre) => genre.trim()).filter(Boolean)
+      : []
+  const rating = isRecommendation ? movie.Rating ?? movie.rating : movie.rating ?? movie.Rating
   const mediaType = movie.media_type ?? movie.Media_Type ?? 'movie'
 
   return (

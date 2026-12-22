@@ -7,50 +7,9 @@ from pathlib import Path
 import pandas as pd
 
 from backend.model_loader import DEFAULT_ADDED_PATH, KEEP_COLUMNS, load_catalogue_frame
+from backend.movie_catalog import row_from_tmdb
 from backend.suggestions import DEFAULT_LOG_PATH
 from backend.tmdb_service import TMDBService, TMDBServiceError, normalize_tmdb_id
-
-
-def _names(value):
-    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
-
-
-def row_from_tmdb(movie):
-    genres = "|".join(_names(movie.get("genres", [])))
-    languages = "|".join(_names(movie.get("languages", [])))
-    if not languages and movie.get("primary_language"):
-        languages = str(movie["primary_language"]).strip()
-    directors = "|".join(_names(movie.get("directors", [])))
-    cast = "|".join(_names(movie.get("cast", [])))
-    row = {column: None for column in KEEP_COLUMNS}
-    row.update({
-        "movie_id": f"tmdb:{movie['tmdb_id']}",
-        "source_primary": "tmdb",
-        "tmdb_id": movie["tmdb_id"],
-        "imdb_id": movie.get("imdb_id"),
-        "title": movie["title"],
-        "original_title": movie.get("original_title"),
-        "year": movie.get("year"),
-        "release_date": movie.get("release_date"),
-        "runtime": movie.get("runtime"),
-        "genres": genres,
-        "genres_recommender": genres,
-        "keywords": "|".join(_names(movie.get("keywords", []))),
-        "overview": movie.get("overview") or "",
-        "tagline": movie.get("tagline") or "",
-        "director": directors,
-        "directors": directors,
-        "directors_recommender": directors,
-        "cast_top10": cast,
-        "cast_recommender": cast,
-        "languages_available": languages,
-        "primary_language": movie.get("primary_language"),
-        "rating": movie.get("rating"),
-        "votes": movie.get("votes"),
-        "recsys_query_ok": True,
-        "recsys_candidate_default": True,
-    })
-    return row
 
 
 def _suggestion_ids(path):

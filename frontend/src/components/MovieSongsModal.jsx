@@ -41,7 +41,7 @@ function MovieSongsModal({ movie, initialData = null, onClose }) {
         }
       })
     return () => controller.abort()
-  }, [movie.movie_id, initialData])
+  }, [movie.movie_id, movie.media_type, initialData])
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow

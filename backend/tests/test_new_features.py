@@ -98,7 +98,7 @@ class CatalogueScriptTests(unittest.TestCase):
             def __init__(self, **_kwargs):
                 pass
 
-            def get_movie_for_suggestion(self, tmdb_id):
+            def get_movie_for_suggestion(self, tmdb_id, _media_type="movie"):
                 return {
                     "tmdb_id": tmdb_id,
                     "imdb_id": "tt9999999",

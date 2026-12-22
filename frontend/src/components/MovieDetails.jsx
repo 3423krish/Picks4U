@@ -45,7 +45,7 @@ function MovieDetails({ movie, customActionUrl = '' }) {
         }
       })
     return () => controller.abort()
-  }, [isSeries, movie.movie_id])
+  }, [isSeries, movie.movie_id, movie.media_type])
   const actionUrl = customActionUrl && movieTitle
     ? `${customActionUrl}${movieTitle
       .split(/\s+/)

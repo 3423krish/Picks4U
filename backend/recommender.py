@@ -46,6 +46,10 @@ def parse_bool(value):
     return str(value).strip().lower() in {"true", "1", "yes", "y"}
 
 
+def identity_analyzer(tokens):
+    return tokens
+
+
 REQUIRED_CATALOGUE_COLUMNS = [
     "movie_id", "source_primary", "imdb_id", "title", "year",
     "genres", "genres_recommender", "keywords", "overview", "tagline",
@@ -175,9 +179,6 @@ def prepare_catalogue(movies_raw):
 
 
 def build_feature_matrices(movies):
-    def identity_analyzer(tokens):
-        return tokens
-
     def create_vectorizers():
         return {
             "genres": TfidfVectorizer(analyzer=identity_analyzer),
@@ -302,9 +303,6 @@ class MediaAwareVectorizer:
 
 def build_query_vectorizers(movies):
     """Fit query transformers with vocabularies aligned to the catalogue matrices."""
-    def identity_analyzer(tokens):
-        return tokens
-
     def create_vectorizers():
         return {
             "genres": TfidfVectorizer(analyzer=identity_analyzer),

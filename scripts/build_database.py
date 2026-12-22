@@ -1,4 +1,5 @@
 ﻿import os
+import pickle
 import sqlite3
 import tempfile
 import numpy as np
@@ -295,10 +296,22 @@ def build_sqlite(df: pd.DataFrame):
     print(f"Built SQLite database at {DB_PATH} ({size_mb:.2f} MB)")
 
 
-def save_artifacts(df: pd.DataFrame, matrices: dict):
+def save_artifacts(df: pd.DataFrame, matrices: dict, vectorizers: dict):
     os.makedirs(ARTIFACTS_DIR, exist_ok=True)
     for block_name, mat in matrices.items():
         sparse.save_npz(os.path.join(ARTIFACTS_DIR, f"X_{block_name}.npz"), mat)
+
+    vectorizer_path = os.path.join(ARTIFACTS_DIR, "feature_vectorizers.pkl")
+    descriptor, temporary_path = tempfile.mkstemp(
+        prefix=".feature-vectorizers-", suffix=".tmp", dir=ARTIFACTS_DIR
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            pickle.dump(vectorizers, handle, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(temporary_path, vectorizer_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
 
     np.savez_compressed(
         os.path.join(ARTIFACTS_DIR, "ranking_arrays.npz"),
@@ -318,9 +331,9 @@ def save_artifacts(df: pd.DataFrame, matrices: dict):
 def main():
     raw_df = load_merged_dataframe()
     prepared_df = prepare_catalogue(raw_df)
-    _, matrices = build_feature_matrices(prepared_df)
+    vectorizers, matrices = build_feature_matrices(prepared_df)
     build_sqlite(prepared_df)
-    save_artifacts(prepared_df, matrices)
+    save_artifacts(prepared_df, matrices, vectorizers)
 
 
 if __name__ == "__main__":

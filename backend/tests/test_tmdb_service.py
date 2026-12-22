@@ -673,6 +673,35 @@ class TMDBServiceTests(unittest.TestCase):
         self.assertEqual(details["cast"], ["Actor One"])
         self.assertEqual(details["poster_url"], "https://image.tmdb.org/t/p/w342/kantara.jpg")
 
+    def test_tv_suggestion_details_use_tv_endpoint_and_fields(self):
+        service = TMDBService(token="test-token")
+        payload = {
+            "id": 456,
+            "name": "Eetha",
+            "original_name": "Eetha",
+            "first_air_date": "2025-03-04",
+            "episode_run_time": [42],
+            "number_of_seasons": 2,
+            "number_of_episodes": 16,
+            "genres": [{"name": "Drama"}],
+            "keywords": {"results": [{"name": "family"}]},
+            "created_by": [{"name": "Creator"}],
+            "credits": {"crew": [], "cast": [{"name": "Lead"}]},
+            "spoken_languages": [],
+            "adult": False,
+        }
+        with patch("backend.tmdb_service.urlopen", return_value=self.response(payload)) as fetch:
+            details = service.get_movie_for_suggestion(456, "tv")
+
+        self.assertEqual(urlsplit(fetch.call_args.args[0].full_url).path, "/3/tv/456")
+        self.assertEqual(details["media_type"], "tv")
+        self.assertEqual(details["title"], "Eetha")
+        self.assertEqual(details["year"], 2025)
+        self.assertEqual(details["runtime"], 42)
+        self.assertEqual(details["number_of_seasons"], 2)
+        self.assertEqual(details["keywords"], ["family"])
+        self.assertEqual(details["directors"], ["Creator"])
+
 
 if __name__ == "__main__":
     unittest.main()

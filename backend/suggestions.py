@@ -105,7 +105,7 @@ def _integer(value, field, minimum, maximum):
 
 
 def validate_suggestion(payload):
-    """Only the title is required; all other fields are optional."""
+    """Validate a plain-text manual suggestion or a selected TMDB identity."""
     if not isinstance(payload, dict):
         raise ValidationError("Request body must be a JSON object.")
     if payload.get("website"):
@@ -114,6 +114,25 @@ def validate_suggestion(payload):
     title = _text(payload, "title", 200)
     if not title:
         raise ValidationError("Please enter the movie title.")
+
+    legacy_movie_id = payload.get("movie_id")
+    legacy_match = None
+    if legacy_movie_id is not None:
+        if not isinstance(legacy_movie_id, str):
+            raise ValidationError("'movie_id' must be a TMDB ID.")
+        legacy_match = re.fullmatch(
+            r"tmdb:(?:(movie|tv):)?(\d+)",
+            legacy_movie_id.strip(),
+        )
+        if not legacy_match:
+            raise ValidationError("'movie_id' must be a TMDB ID.")
+
+    media_type = payload.get(
+        "media_type",
+        legacy_match.group(1) if legacy_match and legacy_match.group(1) else "movie",
+    )
+    if not isinstance(media_type, str) or media_type not in {"movie", "tv"}:
+        raise ValidationError("'media_type' must be 'movie' or 'tv'.")
 
     year = payload.get("year")
     if year in (None, ""):
@@ -125,10 +144,25 @@ def validate_suggestion(payload):
     if tmdb_id in (None, ""):
         tmdb_id = None
     else:
+        if isinstance(tmdb_id, bool) or not (
+            isinstance(tmdb_id, int)
+            or isinstance(tmdb_id, str) and re.fullmatch(r"\d+", tmdb_id.strip())
+        ):
+            raise ValidationError("'tmdb_id' must be a positive integer.")
+        if len(str(tmdb_id)) > 20:
+            raise ValidationError("'tmdb_id' must be a positive integer.")
         tmdb_id = normalize_tmdb_id(tmdb_id)
         if tmdb_id is None:
             raise ValidationError("'tmdb_id' must be a positive integer.")
         tmdb_id = int(tmdb_id)
+
+    if legacy_match:
+        legacy_type, legacy_id = legacy_match.groups()
+        if legacy_type and legacy_type != media_type:
+            raise ValidationError("'movie_id' media type does not match 'media_type'.")
+        if tmdb_id is not None and str(tmdb_id) != str(int(legacy_id)):
+            raise ValidationError("'movie_id' does not match 'tmdb_id'.")
+        tmdb_id = int(legacy_id)
 
     contact = _text(payload, "contact_email", 254)
     if contact and not EMAIL_PATTERN.fullmatch(contact):
@@ -142,6 +176,7 @@ def validate_suggestion(payload):
         "title": title,
         "year": year,
         "tmdb_id": tmdb_id,
+        "media_type": media_type,
         "languages": _list(payload, "languages"),
         "genres": _list(payload, "genres"),
         "director": _text(payload, "director", 120),

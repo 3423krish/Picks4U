@@ -121,7 +121,7 @@ class RecommenderIntegrationTests(unittest.TestCase):
                 response = self.client.get(f"/api/movies/search?q=a&offset={offset}")
                 self.assertEqual(response.status_code, 400)
 
-    def test_live_discovery_hybrid_search_and_live_title_routes(self):
+    def test_live_discovery_and_local_only_search_with_live_title_routes(self):
         source_index = self.recommender.find_movie("3 Idiots", year=2009)
         source = self.recommender.m.iloc[source_index]
         recommendations = self.recommender.recommend_by_movie_id(
@@ -200,29 +200,33 @@ class RecommenderIntegrationTests(unittest.TestCase):
             def get_tmdb_full_metadata(self, _tmdb_id, _media_type):
                 return metadata
 
-        client = create_app(
-            self.recommender,
-            tmdb_service=LiveTMDBService(),
-        ).test_client()
+        service = LiveTMDBService()
+        client = create_app(self.recommender, tmdb_service=service).test_client()
 
         discover = client.get("/api/live-discover")
         self.assertEqual(discover.status_code, 200)
         self.assertEqual(discover.json["trending"][0]["source"], "tmdb_live")
 
-        search = client.get(
-            "/api/movies",
-            query_string={
-                "q": "3 Idiots",
-                "field": "title",
-                "media_type": "all",
-            },
-        )
+        with (
+            patch.object(service, "search_tmdb_live") as live_search,
+            patch.object(service, "get_movie_artworks") as artwork_lookup,
+        ):
+            search = client.get(
+                "/api/movies",
+                query_string={
+                    "q": "3 Idiots",
+                    "field": "title",
+                    "media_type": "all",
+                },
+            )
+        live_search.assert_not_called()
+        artwork_lookup.assert_not_called()
         self.assertEqual(search.status_code, 200)
         self.assertEqual(
             sum(movie["tmdb_id"] == str(int(source.tmdb_id)) for movie in search.json["movies"]),
             1,
         )
-        self.assertIn("tmdb:777", {
+        self.assertNotIn("tmdb:777", {
             movie["movie_id"] for movie in search.json["movies"]
         })
 
@@ -511,7 +515,7 @@ class RecommenderIntegrationTests(unittest.TestCase):
     def test_rate_limit_environment_defaults(self):
         self.assertEqual(
             self._configured_rate_limits({}),
-            [(5, 3600), (600, 3600), (600, 3600)],
+            [(5, 3600), (120, 60), (600, 3600), (600, 3600)],
         )
 
     def test_rate_limit_environment_overrides(self):
@@ -521,7 +525,7 @@ class RecommenderIntegrationTests(unittest.TestCase):
                 "RATE_LIMIT_TMDB_PER_HOUR": "90",
                 "RATE_LIMIT_SUGGESTIONS_PER_HOUR": "8",
             }),
-            [(8, 3600), (45, 3600), (90, 3600)],
+            [(8, 3600), (120, 60), (45, 3600), (90, 3600)],
         )
 
     def test_invalid_rate_limit_environment_uses_defaults(self):
@@ -531,7 +535,7 @@ class RecommenderIntegrationTests(unittest.TestCase):
                 "RATE_LIMIT_TMDB_PER_HOUR": "-1",
                 "RATE_LIMIT_SUGGESTIONS_PER_HOUR": "0",
             }),
-            [(5, 3600), (600, 3600), (600, 3600)],
+            [(5, 3600), (120, 60), (600, 3600), (600, 3600)],
         )
 
     def test_api_adds_tmdb_artwork_urls_to_current_movie_responses(self):
@@ -841,10 +845,18 @@ class RecommenderIntegrationTests(unittest.TestCase):
         class FakeTMDBService:
             configured = True
 
-            def search_movies(self, query):
-                return [{"tmdb_id": 991, "title": query, "year": 2022, "poster_url": None}]
+            def search_tmdb_live(self, query):
+                if query.casefold() == "kantara":
+                    return [{
+                        "tmdb_id": 991,
+                        "title": query,
+                        "year": 2022,
+                        "poster_url": None,
+                        "media_type": "movie",
+                    }]
+                return []
 
-            def get_movie_for_suggestion(self, tmdb_id):
+            def get_movie_for_suggestion(self, tmdb_id, _media_type="movie"):
                 return {"tmdb_id": tmdb_id, "title": "Suggested Film"}
 
             def get_movie_artwork(
@@ -893,7 +905,7 @@ class RecommenderIntegrationTests(unittest.TestCase):
             self.assertEqual(exists.json["status"], "exists")
             self.assertEqual(exists.json["movie_id"], "tmdb:19995")
 
-    def test_suggestion_email_succeeds_when_local_save_fails(self):
+    def test_suggestion_save_failure_returns_a_friendly_error(self):
         client = create_app(
             self.recommender,
             tmdb_service=OfflineTMDBService(),
@@ -907,17 +919,16 @@ class RecommenderIntegrationTests(unittest.TestCase):
                 json={"title": "Mail-delivered Film"},
             )
 
-        self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json["status"], "received")
-        self.assertTrue(response.json["emailed"])
-        self.assertFalse(response.json["saved"])
-        send_email.assert_called_once()
+        self.assertEqual(response.status_code, 500)
+        self.assertIn("could not be saved", response.json["error"])
+        self.assertNotIn("disk unavailable", response.json["error"])
+        send_email.assert_not_called()
 
     def test_tmdb_routes_report_upstream_rate_limit(self):
         class RateLimitedTMDBService:
             configured = True
 
-            def search_movies(self, _query):
+            def search_tmdb_live(self, _query):
                 raise TMDBServiceError("TMDB rate limit reached.", 429)
 
         client = create_app(self.recommender, tmdb_service=RateLimitedTMDBService()).test_client()

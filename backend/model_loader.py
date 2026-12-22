@@ -1,4 +1,5 @@
-﻿import os
+﻿import logging
+import os
 import sqlite3
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -25,6 +26,7 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 KEEP_COLUMNS = [
     "movie_id", "source_primary", "tmdb_id", "imdb_id", "title", "original_title",
+    "media_type", "number_of_seasons", "number_of_episodes",
     "year", "release_date", "runtime", "genres", "genres_recommender", "keywords",
     "overview", "tagline", "director", "directors", "directors_recommender",
     "cast_top10", "cast_recommender", "languages_available", "primary_language",
@@ -32,6 +34,7 @@ KEEP_COLUMNS = [
 ]
 
 MATRIX_BLOCKS = ["genres", "keywords", "text", "cast", "director", "title"]
+LOGGER = logging.getLogger(__name__)
 
 
 def _normalise_tmdb_id(value):
@@ -89,6 +92,15 @@ def load_catalogue_frame(catalogue_path=None, added_path=None):
             "movie_project/data/final, or set MOVIE_DATA_PATH."
         )
     movies = read_table(path)
+    if "media_type" not in movies.columns:
+        movies["media_type"] = "movie"
+    movies["media_type"] = (
+        movies["media_type"].fillna("movie").astype(str).str.strip().str.casefold()
+        .replace("", "movie")
+    )
+    for column in ("number_of_seasons", "number_of_episodes"):
+        if column not in movies.columns:
+            movies[column] = None
 
     extra_value = (
         str(added_path)
@@ -160,6 +172,11 @@ def load_catalogue_frame(catalogue_path=None, added_path=None):
 
 
 def _load_from_sqlite_and_artifacts(db_path: Path, artifacts_dir: Path):
+    from .catalog_additions import (
+        FeatureMatrixMismatchError,
+        append_persisted_feature_rows,
+    )
+
     with sqlite3.connect(str(db_path)) as conn:
         df = pd.read_sql_query("SELECT * FROM movies ORDER BY uid ASC", conn)
 
@@ -170,11 +187,21 @@ def _load_from_sqlite_and_artifacts(db_path: Path, artifacts_dir: Path):
     df["recsys_candidate_default"] = df["eligible"].astype(bool)
 
     movies = prepare_catalogue(df)
+    if "quality" in df.columns:
+        movies["quality"] = pd.to_numeric(df["quality"], errors="coerce").fillna(0.0).to_numpy()
     matrices = {
         block: sparse.load_npz(artifacts_dir / f"X_{block}.npz")
         for block in MATRIX_BLOCKS
     }
-    return MovieRecommender(movies, matrices, {})
+    try:
+        matrices = append_persisted_feature_rows(df, matrices, db_path)
+        vectorizers = {}
+    except FeatureMatrixMismatchError:
+        LOGGER.warning(
+            "Persisted feature rows do not match model artifacts; rebuilding from the catalog."
+        )
+        vectorizers, matrices = build_feature_matrices(movies)
+    return MovieRecommender(movies, matrices, vectorizers)
 
 
 def load_recommender(catalogue_path=None, added_path=None):

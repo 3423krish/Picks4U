@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { useDebounce } from '../hooks/useDebounce.js'
-import { submitSuggestion, tmdbMovie, tmdbSearch } from '../services/api.js'
+import {
+  checkLocalMovie,
+  submitSuggestion,
+  tmdbMovie,
+  tmdbSearch,
+} from '../services/api.js'
 import MovieArtwork from './MovieArtwork.jsx'
 
 const MAX_MOVIE_YEAR = new Date().getFullYear() + 3
@@ -9,7 +14,19 @@ function splitList(value) {
   return value.split(',').map((item) => item.trim()).filter(Boolean)
 }
 
-function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie }) {
+function getTmdbId(value) {
+  const linkMatch = value.match(/themoviedb\.org\/movie\/(\d+)/i)
+  const directId = value.trim().match(/^\d+$/)
+  return linkMatch?.[1] || directId?.[0] || null
+}
+
+function SuggestionModal({
+  initialTitle,
+  returnFocusRef,
+  onClose,
+  onSelectMovie,
+  onQueued,
+}) {
   const [form, setForm] = useState({
     title: initialTitle,
     year: '',
@@ -25,6 +42,7 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
   const [searchState, setSearchState] = useState({ query: '', status: 'idle', results: [], error: '' })
   const [detailsState, setDetailsState] = useState({ status: 'idle', error: '' })
   const [selectedTmdbId, setSelectedTmdbId] = useState(null)
+  const [selectedMediaType, setSelectedMediaType] = useState('movie')
   const [autofilled, setAutofilled] = useState(false)
   const [submitState, setSubmitState] = useState({ status: 'idle', error: '', result: null })
   const debouncedTitle = useDebounce(form.title, 500)
@@ -51,20 +69,64 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
     const controller = new AbortController()
     const query = debouncedTitle.trim()
     if (!query) return undefined
-    tmdbSearch(query, controller.signal)
-      .then((response) => {
+    const directId = getTmdbId(query)
+    async function lookup() {
+      try {
+        const localMovie = await checkLocalMovie(
+          directId
+            ? { tmdb_id: directId, title: query, media_type: 'movie' }
+            : { title: query },
+          controller.signal,
+        )
+        if (localMovie.exists) {
+          setSearchState({
+            query,
+            status: 'exists',
+            results: [],
+            localMovie,
+            error: '',
+          })
+          setDetailsState({ status: 'idle', error: '' })
+          setSelectedTmdbId(null)
+          return
+        }
+
+        if (directId) {
+          setSearchState({ query, status: 'success', results: [], error: '' })
+          setDetailsState({ status: 'loading', error: '' })
+          const details = await tmdbMovie(directId, controller.signal)
+          setSelectedTmdbId(details.tmdb_id)
+          setSelectedMediaType('movie')
+          setAutofilled(true)
+          setForm((current) => ({
+            ...current,
+            title: details.title || current.title,
+            year: details.year ? String(details.year) : '',
+            languages: (details.languages || []).join(', '),
+            genres: (details.genres || []).join(', '),
+            director: (details.directors || []).join(', '),
+            cast: (details.cast || []).join(', '),
+            overview: details.overview || '',
+          }))
+          setDetailsState({ status: 'success', error: '' })
+          return
+        }
+
+        const response = await tmdbSearch(query, controller.signal)
         setSearchState({
           query,
           status: response.available ? 'success' : 'unavailable',
           results: response.results.slice(0, 8),
           error: '',
         })
-      })
-      .catch((error) => {
+      } catch (error) {
         if (error.name !== 'AbortError') {
           setSearchState({ query, status: 'error', results: [], error: error.message })
+          if (directId) setDetailsState({ status: 'error', error: error.message })
         }
-      })
+      }
+    }
+    lookup()
     return () => controller.abort()
   }, [debouncedTitle])
 
@@ -118,10 +180,35 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
     const controller = new AbortController()
     detailsControllerRef.current = controller
     setSelectedTmdbId(result.tmdb_id)
+    setSelectedMediaType(result.media_type === 'tv' ? 'tv' : 'movie')
     setAutofilled(true)
+    setForm((current) => ({
+      ...current,
+      title: result.title || current.title,
+      year: result.year ? String(result.year) : '',
+    }))
     setDetailsState({ status: 'loading', error: '' })
     try {
-      const details = await tmdbMovie(result.tmdb_id, controller.signal)
+      const localMovie = await checkLocalMovie({
+        tmdb_id: result.tmdb_id,
+        media_type: result.media_type === 'tv' ? 'tv' : 'movie',
+      }, controller.signal)
+      if (localMovie.exists) {
+        setSearchState((current) => ({
+          ...current,
+          status: 'exists',
+          localMovie,
+        }))
+        setSelectedTmdbId(null)
+        setSelectedMediaType('movie')
+        setDetailsState({ status: 'idle', error: '' })
+        return
+      }
+      const details = await tmdbMovie(
+        result.tmdb_id,
+        controller.signal,
+        result.media_type === 'tv' ? 'tv' : 'movie',
+      )
       setForm((current) => ({
         ...current,
         title: details.title || result.title,
@@ -143,6 +230,7 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
   function switchToManualEntry() {
     detailsControllerRef.current?.abort()
     setSelectedTmdbId(null)
+    setSelectedMediaType('movie')
     setAutofilled(false)
     setDetailsState({ status: 'idle', error: '' })
   }
@@ -154,6 +242,7 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
       title: form.title.trim(),
       year: form.year.trim() || null,
       tmdb_id: selectedTmdbId,
+      media_type: selectedMediaType,
       languages: splitList(form.languages),
       genres: splitList(form.genres),
       director: form.director.trim(),
@@ -166,6 +255,14 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
     }
     try {
       const result = await submitSuggestion(payload)
+      if (result.status === 'processing') {
+        onQueued({
+          ...result,
+          tmdb_id: selectedTmdbId,
+          media_type: selectedMediaType,
+          title: form.title.trim(),
+        })
+      }
       setSubmitState({ status: result.status, error: result.message || '', result })
     } catch (error) {
       setSubmitState({
@@ -179,7 +276,9 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
 
   const alreadyExists = submitState.status === 'exists'
   const duplicate = submitState.status === 'duplicate'
-  const submitted = submitState.status === 'received'
+  const catalogAdded = submitState.status === 'added'
+  const queued = submitState.status === 'queued' || submitState.status === 'processing'
+  const submitted = submitState.status === 'received' || catalogAdded || queued
 
   return (
     <div
@@ -205,20 +304,56 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
 
         {submitted && (
           <div className="suggestion-result suggestion-result--success" role="status">
-            <strong>Thank you for the suggestion.</strong>
-            <p>
-              {submitState.result.saved === false
-                ? 'An email notification was sent, but the local copy could not be saved.'
-                : submitState.result.emailed
-                  ? 'Your movie details were saved and an email notification was sent to the catalogue administrator.'
-                  : 'Your movie details were saved, but the email could not be sent. The Flask server may need SMTP configuration.'}
-            </p>
-            <button className="button button--primary" type="button" onClick={onClose}>Done</button>
+            <strong>
+              {catalogAdded || queued
+                ? submitState.result.message
+                : "Thanks for your Suggestion! We'll add this after confirming it."}
+            </strong>
+            {!catalogAdded && !queued && (
+              <p>
+                {submitState.result.saved === false
+                  ? 'An email notification was sent, but the local copy could not be saved.'
+                  : submitState.result.emailed
+                    ? 'Your movie details were saved and an email notification was sent to the catalogue administrator.'
+                    : 'Your movie details were saved, but the email could not be sent. The Flask server may need SMTP configuration.'}
+              </p>
+            )}
+            {queued && (
+              <button className="button button--primary" type="button" onClick={onClose}>
+                Search another movie
+              </button>
+            )}
+            {catalogAdded && (
+              <>
+                <p>Here are five movies you might enjoy next:</p>
+                <div className="suggestion-recommendations">
+                  {submitState.result.recommendations.map((movie) => (
+                    <button
+                      className="suggestion-recommendation"
+                      key={movie.movie_id}
+                      type="button"
+                      onClick={() => onSelectMovie(movie.movie_id)}
+                    >
+                      <span>{movie.title}</span>
+                      <small>{movie.year || 'Year unknown'}</small>
+                    </button>
+                  ))}
+                </div>
+                <button
+                  className="button button--primary"
+                  type="button"
+                  onClick={() => onSelectMovie(submitState.result.movie_id)}
+                >
+                  View movie
+                </button>
+              </>
+            )}
+            {!queued && <button className="button button--primary" type="button" onClick={onClose}>Done</button>}
           </div>
         )}
         {alreadyExists && (
           <div className="suggestion-result" role="status">
-            <strong>This movie is already in the catalogue.</strong>
+            <strong>This title already exists in Picks4U.</strong>
             <p>You can open its existing Picks4U profile.</p>
             <button
               className="button button--primary"
@@ -236,7 +371,6 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
             <button className="button button--primary" type="button" onClick={onClose}>Done</button>
           </div>
         )}
-
         {!submitted && !alreadyExists && !duplicate && (
           <form className="suggestion-form" onSubmit={handleSubmit}>
             <label className="form-field">
@@ -247,25 +381,73 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
                 required
                 maxLength={200}
                 value={form.title}
+                readOnly={Boolean(selectedTmdbId)}
                 onChange={(event) => {
                   detailsControllerRef.current?.abort()
                   updateField('title', event.target.value)
                   setSelectedTmdbId(null)
+                  setSelectedMediaType('movie')
                   setAutofilled(false)
                   setDetailsState({ status: 'idle', error: '' })
                 }}
               />
+              {selectedTmdbId && (
+                <small className="control-help">
+                This title is selected from TMDB and can’t be edited.
+                </small>
+              )}
             </label>
 
-            {form.title.trim() && (
+            {selectedTmdbId && (
+              <section className="selected-tmdb-movie" aria-label="Selected TMDB movie details">
+                <span className="form-section-label">
+                  TMDB {selectedMediaType === 'tv' ? 'SERIES' : 'MOVIE'} DETAILS
+                </span>
+                {detailsState.status === 'loading' && (
+                  <p className="control-help" role="status">Loading selected movie details…</p>
+                )}
+                {detailsState.status === 'error' && (
+                  <p className="language-error" role="alert">{detailsState.error}</p>
+                )}
+                {detailsState.status === 'success' && (
+                  <dl>
+                    <div><dt>Year</dt><dd>{form.year || 'Unknown'}</dd></div>
+                    <div><dt>Genres</dt><dd>{form.genres || 'Not listed'}</dd></div>
+                    <div><dt>Languages</dt><dd>{form.languages || 'Not listed'}</dd></div>
+                    <div><dt>Director</dt><dd>{form.director || 'Not listed'}</dd></div>
+                    <div><dt>Main cast</dt><dd>{form.cast || 'Not listed'}</dd></div>
+                    <div className="selected-tmdb-movie__overview">
+                      <dt>Overview</dt><dd>{form.overview || 'No overview available.'}</dd>
+                    </div>
+                  </dl>
+                )}
+                <button className="text-button manual-entry" type="button" onClick={switchToManualEntry}>
+                  Change movie
+                </button>
+              </section>
+            )}
+
+            {!selectedTmdbId && form.title.trim() && (
               <div className="tmdb-lookup" aria-live="polite">
                 <span className="form-section-label">TMDB MATCHES</span>
                 {searchPending && <p className="control-help" role="status">Searching TMDB…</p>}
                 {currentSearch && searchState.status === 'unavailable' && (
                   <p className="control-help">TMDB lookup is not configured; you can enter details manually.</p>
                 )}
+                {currentSearch && searchState.status === 'exists' && (
+                  <div className="suggestion-local-match" role="status">
+                    <span>{searchState.localMovie.title} is already in the catalog.</span>
+                    <button
+                      className="text-button"
+                      type="button"
+                      onClick={() => onSelectMovie(searchState.localMovie.movie_id)}
+                    >
+                      Open movie
+                    </button>
+                  </div>
+                )}
                 {currentSearch && searchState.status === 'error' && <p className="language-error" role="alert">{searchState.error}</p>}
-                {currentSearch && searchState.status === 'success' && searchState.results.length === 0 && (
+                {currentSearch && searchState.status === 'success' && searchState.results.length === 0 && !getTmdbId(debouncedTitle) && (
                   <p className="control-help">No TMDB matches. Continue with manual entry.</p>
                 )}
                 {detailsState.status === 'loading' && <p className="control-help" role="status">Loading selected movie details…</p>}
@@ -275,10 +457,13 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
                     {currentSearchResults.map((result) => (
                       <button
                         className={`tmdb-result${selectedTmdbId === result.tmdb_id ? ' tmdb-result--selected' : ''}`}
-                        key={result.tmdb_id}
+                        key={`${result.media_type}:${result.tmdb_id}`}
                         type="button"
                         role="listitem"
-                        aria-pressed={selectedTmdbId === result.tmdb_id}
+                        aria-pressed={
+                          selectedTmdbId === result.tmdb_id
+                          && selectedMediaType === result.media_type
+                        }
                         onClick={() => selectTmdbMovie(result)}
                       >
                         <span className="tmdb-result__poster">
@@ -295,7 +480,7 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
               </div>
             )}
 
-            <div className="suggestion-fields">
+            {!selectedTmdbId && <div className="suggestion-fields">
               <label className="form-field">
                 <span>Year</span>
                 <input type="number" min="1880" max={MAX_MOVIE_YEAR} value={form.year} onChange={(event) => updateField('year', event.target.value)} />
@@ -325,21 +510,21 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
                 <textarea maxLength={1000} rows="2" value={form.note} onChange={(event) => updateField('note', event.target.value)} />
               </label>
               <label className="form-field form-field--wide">
-                <span>Email address <small>(optional; only for updates if the movie is added)</small></span>
+                <span>Email address <small>(optional; only for updates about your suggestion)</small></span>
                 <input type="email" maxLength={254} value={form.contact_email} onChange={(event) => updateField('contact_email', event.target.value)} />
               </label>
-              <label className="honeypot" aria-hidden="true">
-                Website
-                <input
-                  type="text"
-                  name="website"
-                  tabIndex="-1"
-                  autoComplete="off"
-                  value={form.website}
-                  onChange={(event) => updateField('website', event.target.value)}
-                />
-              </label>
-            </div>
+            </div>}
+            <label className="honeypot" aria-hidden="true">
+              Website
+              <input
+                type="text"
+                name="website"
+                tabIndex="-1"
+                autoComplete="off"
+                value={form.website}
+                onChange={(event) => updateField('website', event.target.value)}
+              />
+            </label>
 
             {submitState.status === 'error' && (
               <p className="language-error" role="alert">
@@ -348,7 +533,14 @@ function SuggestionModal({ initialTitle, returnFocusRef, onClose, onSelectMovie 
             )}
             <div className="suggestion-form__actions">
               <button className="button button--outline" type="button" onClick={onClose}>Cancel</button>
-              <button className="button button--primary" type="submit" disabled={submitState.status === 'loading' || !form.title.trim()}>
+              <button
+                className="button button--primary"
+                type="submit"
+                disabled={
+                  submitState.status === 'loading'
+                  || !form.title.trim()
+                }
+              >
                 {submitState.status === 'loading' ? 'Sending…' : 'Send suggestion'}
               </button>
             </div>
