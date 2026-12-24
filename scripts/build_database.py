@@ -179,6 +179,7 @@ def build_sqlite(df: pd.DataFrame):
         poster_path TEXT,
         query_ok INTEGER,
         eligible INTEGER,
+        is_permanent INTEGER NOT NULL DEFAULT 1,
         quality REAL,
         number_of_seasons INTEGER,
         number_of_episodes INTEGER
