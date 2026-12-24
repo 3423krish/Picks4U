@@ -22,6 +22,10 @@ FEATURE_BLOCKS = ["genres", "keywords", "text", "cast", "director", "title"]
 _CATALOGUE_LOCK = threading.RLock()
 
 
+def auto_catalog_add_enabled():
+    return os.getenv("ENABLE_AUTO_CATALOG_ADD", "").strip().casefold() == "true"
+
+
 class FeatureMatrixMismatchError(ValueError):
     """Raised when persisted feature rows were built for different matrices."""
 

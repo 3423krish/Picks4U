@@ -1,6 +1,7 @@
 import difflib
 import logging
 import re
+import sys
 
 import numpy as np
 import pandas as pd
@@ -9,6 +10,22 @@ from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.preprocessing import normalize
 
 LOGGER = logging.getLogger(__name__)
+
+
+def print_rss(label):
+    try:
+        import psutil
+    except ImportError:
+        try:
+            import resource
+        except ImportError:
+            print(f"[memory] {label}: rss unavailable", flush=True)
+            return
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        rss_mb = rss / 1024 if sys.platform.startswith("linux") else rss / (1024 ** 2)
+    else:
+        rss_mb = psutil.Process().memory_info().rss / (1024 ** 2)
+    print(f"[memory] {label}: rss={rss_mb:.1f} MB", flush=True)
 
 
 def split_pipe(value):
@@ -492,7 +509,14 @@ class MovieRecommender:
         coverage, sims = coverage or {}, {}
         for b, qb in q.items():
             if qb is None or qb.nnz == 0: continue
-            s = (self.X[b] @ qb.T).toarray().ravel()
+            query_vec = qb.astype(np.float32, copy=False)
+            scores = (
+                self.X[b].dot(query_vec.T)
+                .toarray()
+                .ravel()
+                .astype(np.float32, copy=False)
+            )
+            s = scores
             if b in coverage:
                 qbin = (qb > 0).astype(np.float32)
                 cov = (self.B[b] @ qbin.T).toarray().ravel() / qbin.sum()

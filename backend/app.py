@@ -14,9 +14,13 @@ import pandas as pd
 from flask import Flask, current_app, jsonify, request
 from werkzeug.exceptions import HTTPException
 
-from .catalog_additions import add_movie_to_catalogue, recommendations_for_new_movie
+from .catalog_additions import (
+    add_movie_to_catalogue,
+    auto_catalog_add_enabled,
+    recommendations_for_new_movie,
+)
 from .model_loader import DEFAULT_ADDED_PATH, load_recommender, resolve_db_path
-from .recommender import LANGUAGE_MODES, PRESETS
+from .recommender import LANGUAGE_MODES, PRESETS, print_rss
 from .suggestions import (
     RateLimiter,
     ValidationError,
@@ -406,6 +410,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
     app.config["MOVIE_RECOMMENDER"] = (
         recommender if recommender is not None else load_recommender()
     )
+    print_rss("startup")
     app.config["TMDB_SERVICE"] = tmdb_service if tmdb_service is not None else TMDBService()
     app.config["SUGGESTIONS_LOG"] = suggestions_log
     app.config["MOVIE_DB_PATH"] = db_path
@@ -663,8 +668,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
             if details is None:
                 return _error("TMDB title details were not found.", 404)
 
-            # Promote this clicked live/discovery title into the permanent catalog in the background
-            if details.get("adult") is not True:
+            if auto_catalog_add_enabled() and details.get("adult") is not True:
                 tmdb_id_str, media_type = live_identity
                 already_in_catalog = (
                     (engine.m["tmdb_id"].map(normalize_tmdb_id) == tmdb_id_str)
@@ -891,6 +895,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
             media_type = live_metadata["media_type"]
         try:
             if live_metadata is not None:
+                print_rss(f"before tmdb recommend {movie_id}")
                 recommendations = engine.recommend_by_metadata(
                     live_metadata,
                     n=n,
@@ -919,6 +924,9 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                 )
         except (KeyError, ValueError) as error:
             return _error(str(error.args[0]), 400)
+        finally:
+            if live_metadata is not None:
+                print_rss(f"after tmdb recommend {movie_id}")
 
         results = [
             {key: _json_value(value) for key, value in row.items()}
