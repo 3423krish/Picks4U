@@ -370,7 +370,7 @@ def _live_movie_identity(movie_id, media_type=None):
     match = re.fullmatch(r"tmdb:(?:(movie|tv):)?(\d+)", movie_id)
     if not match:
         return None
-    resolved_media_type = match.group(1) or media_type
+    resolved_media_type = match.group(1) or media_type or "movie"
     if resolved_media_type not in {"movie", "tv"}:
         return None
     tmdb_id = normalize_tmdb_id(match.group(2))
