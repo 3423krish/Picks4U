@@ -199,7 +199,7 @@ def _load_from_sqlite_and_artifacts(db_path: Path, artifacts_dir: Path):
     try:
         matrices = append_persisted_feature_rows(df, matrices, db_path)
         vectorizers = {}
-    except FeatureMatrixMismatchError:
+    except (FeatureMatrixMismatchError, ValueError):
         LOGGER.warning(
             "Persisted feature rows do not match model artifacts; rebuilding from the catalog."
         )
