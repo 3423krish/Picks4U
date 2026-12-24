@@ -1,4 +1,5 @@
-﻿import math
+﻿import gc
+import math
 import logging
 import os
 import re
@@ -11,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pandas as pd
 from flask import Flask, current_app, jsonify, request
+from werkzeug.exceptions import HTTPException
 
 from .catalog_additions import add_movie_to_catalogue, recommendations_for_new_movie
 from .model_loader import DEFAULT_ADDED_PATH, load_recommender, resolve_db_path
@@ -26,6 +28,7 @@ from .tmdb_service import (
     TMDBService,
     TMDBServiceError,
     load_live_discover_from_db,
+    ensure_movie_cache_schema,
     normalize_tmdb_id,
     save_live_discover_to_db,
     save_movie_images,
@@ -80,14 +83,18 @@ def _process_catalogue_addition(app, job_id, tmdb_id, media_type, record):
             "overview": movie.get("overview") or "",
             "autofilled": True,
         })
-        updated_engine, status, movie_id = add_movie_to_catalogue(
-            app.config["MOVIE_RECOMMENDER"],
-            movie,
-            app.config["MOVIE_DB_PATH"],
-            app.config["MOVIE_ADDED_PATH"],
-        )
-        if status == "added":
-            app.config["MOVIE_RECOMMENDER"] = updated_engine
+        with app.config["CATALOGUE_UPDATE_LOCK"]:
+            previous_engine = app.config["MOVIE_RECOMMENDER"]
+            updated_engine, status, movie_id = add_movie_to_catalogue(
+                previous_engine,
+                movie,
+                app.config["MOVIE_DB_PATH"],
+                app.config["MOVIE_ADDED_PATH"],
+            )
+            if status == "added":
+                app.config["MOVIE_RECOMMENDER"] = updated_engine
+            del previous_engine
+            gc.collect()
         recommendations = recommendations_for_new_movie(updated_engine, movie_id)
         _set_catalogue_job(
             app,
@@ -101,7 +108,10 @@ def _process_catalogue_addition(app, job_id, tmdb_id, media_type, record):
         )
     except Exception:
         LOGGER.exception("Could not process TMDB suggestion job %s.", job_id)
-        send_email(record)
+        try:
+            send_email(record)
+        except Exception:
+            LOGGER.exception("Could not send follow-up email for suggestion job %s.", job_id)
         _set_catalogue_job(
             app,
             job_id,
@@ -390,12 +400,15 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
     """Create the API and initialize the engine once for this app instance."""
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+    db_path = resolve_db_path() if recommender is None else None
+    if db_path is not None:
+        ensure_movie_cache_schema(db_path)
     app.config["MOVIE_RECOMMENDER"] = (
         recommender if recommender is not None else load_recommender()
     )
     app.config["TMDB_SERVICE"] = tmdb_service if tmdb_service is not None else TMDBService()
     app.config["SUGGESTIONS_LOG"] = suggestions_log
-    app.config["MOVIE_DB_PATH"] = resolve_db_path() if recommender is None else None
+    app.config["MOVIE_DB_PATH"] = db_path
     app.config["MOVIE_ADDED_PATH"] = (
         os.getenv("MOVIE_ADDED_PATH", "").strip() or str(DEFAULT_ADDED_PATH)
     )
@@ -411,6 +424,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
     app.config["CATALOGUE_JOBS"] = {}
     app.config["CATALOGUE_JOB_KEYS"] = {}
     app.config["CATALOGUE_JOBS_LOCK"] = threading.Lock()
+    app.config["CATALOGUE_UPDATE_LOCK"] = threading.Lock()
     suggestion_limiter = RateLimiter(
         limit=_rate_limit_from_env("RATE_LIMIT_SUGGESTIONS_PER_HOUR", 5),
         window=3600,
@@ -429,6 +443,13 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
     @app.errorhandler(413)
     def request_too_large(_exception):
         return _error("Request body must be no larger than 64 KB.", 413)
+
+    @app.errorhandler(Exception)
+    def handle_unexpected_error(exception):
+        if isinstance(exception, HTTPException):
+            return _error(exception.description, exception.code or 500)
+        LOGGER.exception("Unhandled backend request error.")
+        return _error("An unexpected error occurred.", 500)
 
     @app.route("/api/health", methods=["GET"])
     def health():
@@ -659,22 +680,6 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                                 "media_type": media_type,
                             },
                         )
-                        if not already_in_catalog:
-                            try:
-                                job = _queue_catalogue_addition(
-                                    current_app._get_current_object(),
-                                    {
-                                        "title": details.get("title") or "Untitled",
-                                        "tmdb_id": int(tmdb_id_str),
-                                        "media_type": media_type,
-                                    },
-                                )
-                            except RuntimeError:
-                                LOGGER.warning(
-                                    "Could not queue background catalog addition for %s:%s",
-                                    media_type,
-                                    tmdb_id_str,
-                                )
                     except RuntimeError:
                         LOGGER.warning(
                             "Could not queue background catalog addition for %s:%s",

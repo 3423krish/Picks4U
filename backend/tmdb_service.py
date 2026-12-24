@@ -64,6 +64,34 @@ def _empty_artwork():
         "backdrop_url": None,
     }
 
+
+def ensure_movie_cache_schema(db_path):
+    """Apply additive movie-table migrations required by runtime SQLite queries."""
+    if not db_path or not Path(db_path).is_file():
+        return
+
+    required_columns = {
+        "is_permanent": "INTEGER NOT NULL DEFAULT 1",
+        "backdrop_path": "TEXT",
+        "expires_at": "TEXT",
+        "last_updated": "TEXT",
+    }
+    with sqlite3.connect(str(db_path), timeout=10) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(movies)")
+        }
+        if not columns:
+            raise sqlite3.OperationalError(
+                "The movie database does not contain a movies table."
+            )
+        for column, definition in required_columns.items():
+            if column not in columns:
+                conn.execute(
+                    f"ALTER TABLE movies ADD COLUMN {column} {definition}"
+                )
+
+
 def save_movie_images(tmdb_id, poster_path=None, backdrop_path=None, db_path=None):
     """
     Saves missing poster_path and/or backdrop_path back to picks4u.db.
@@ -79,7 +107,7 @@ def save_movie_images(tmdb_id, poster_path=None, backdrop_path=None, db_path=Non
         return
 
     try:
-        with sqlite3.connect(str(db_path)) as conn:
+        with sqlite3.connect(str(db_path), timeout=10) as conn:
             conn.execute(
                 """
                 UPDATE movies
@@ -99,7 +127,7 @@ def load_live_discover_from_db(db_path, region="IN"):
     if not db_path:
         return None
     try:
-        with sqlite3.connect(str(db_path)) as conn:
+        with sqlite3.connect(str(db_path), timeout=10) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """
@@ -156,7 +184,7 @@ def save_live_discover_to_db(db_path, shelves, region="IN", ttl_hours=24):
     if not db_path or not isinstance(shelves, dict):
         return
     try:
-        with sqlite3.connect(str(db_path)) as conn:
+        with sqlite3.connect(str(db_path), timeout=10) as conn:
             # 1. Delete expired temporary rows (never touch is_permanent = 1)
             conn.execute(
                 """
@@ -219,7 +247,7 @@ def find_permanent_movie_id(db_path, tmdb_id):
     if not db_path or not tmdb_id:
         return None
     try:
-        with sqlite3.connect(str(db_path)) as conn:
+        with sqlite3.connect(str(db_path), timeout=10) as conn:
             row = conn.execute(
                 """
                 SELECT movie_id FROM movies

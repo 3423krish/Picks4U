@@ -1,3 +1,4 @@
+import gc
 import json
 import logging
 import os
@@ -101,6 +102,31 @@ def _feature_inputs(movie):
     }
 
 
+def _addition_quality(engine, movie):
+    source = movie["source"]
+    existing = engine.m.loc[engine.m["source"].eq(source), ["rating", "votes"]]
+    ratings = pd.to_numeric(existing["rating"], errors="coerce").to_numpy(dtype=np.float64)
+    votes = pd.to_numeric(existing["votes"], errors="coerce").to_numpy(dtype=np.float64)
+    rating = float(movie["rating"]) if pd.notna(movie["rating"]) else np.nan
+    vote_count = float(movie["votes"]) if pd.notna(movie["votes"]) else 0.0
+    ratings = np.append(ratings, rating)
+    votes = np.append(votes, vote_count)
+
+    valid_votes = votes[np.isfinite(votes) & (votes > 0)]
+    prior_weight = max(float(np.quantile(valid_votes, 0.60)), 300.0) if len(valid_votes) else 300.0
+    mean_rating = float(np.nanmean(ratings)) if np.isfinite(ratings).any() else 0.0
+    ratings = np.where(np.isfinite(ratings), ratings, mean_rating)
+    votes = np.clip(np.nan_to_num(votes, nan=0.0), 0.0, None)
+    denominator = votes + prior_weight
+    weighted_rating = (
+        (votes / denominator) * ratings
+        + (prior_weight / denominator) * mean_rating
+    )
+    rating_percentile = pd.Series(weighted_rating).rank(pct=True).iloc[-1]
+    vote_confidence = votes[-1] / denominator[-1]
+    return 0.9 * rating_percentile + 0.1 * vote_confidence
+
+
 def _serialize_feature_rows(feature_rows):
     return json.dumps({
         block: {
@@ -165,22 +191,32 @@ def append_persisted_feature_rows(movies, matrices, db_path):
                 _feature_row_from_json(payload, block, matrix.shape[1])
             )
     return {
-        block: sparse.vstack([matrix, *additions[block]], format="csr").astype(np.float32)
+        block: sparse.vstack(
+            [matrix, *additions[block]],
+            format="csr",
+            dtype=np.float32,
+        )
         for block, matrix in matrices.items()
     }
 
 
 def _prepare_addition(engine, tmdb_movie):
     row = row_from_tmdb(tmdb_movie)
-    raw_catalogue = engine.m.reindex(columns=model_loader.KEEP_COLUMNS)
-    combined_raw = pd.concat(
-        [raw_catalogue, pd.DataFrame([row], columns=model_loader.KEEP_COLUMNS)],
-        ignore_index=True,
+    prepared = prepare_catalogue(
+        pd.DataFrame([row], columns=model_loader.KEEP_COLUMNS)
     )
-    prepared = prepare_catalogue(combined_raw)
-    prepared.loc[:engine.N - 1, "quality"] = engine.quality
-    prepared.loc[:engine.N - 1, "metadata_richness"] = engine.metadata_richness
-    new_movie = prepared.iloc[[-1]].copy()
+    prepared["uid"] = engine.N
+    prepared["quality"] = _addition_quality(engine, prepared.iloc[0])
+    new_movie = prepared
+    addition = new_movie.reindex(columns=engine.m.columns)
+    frames = [
+        frame.dropna(axis=0, how="all").dropna(axis=1, how="all")
+        for frame in (engine.m, addition)
+        if not frame.empty
+    ]
+    expanded_movies = pd.concat(frames, ignore_index=True).reindex(
+        columns=engine.m.columns
+    )
     inputs = _feature_inputs(new_movie)
     engine, vectorizers = _movie_vectorizers(engine)
     feature_rows = {}
@@ -199,18 +235,22 @@ def _prepare_addition(engine, tmdb_movie):
         feature_rows[block] = transformed
 
     expanded_matrices = {
-        block: sparse.vstack([matrix, feature_rows[block]], format="csr").astype(np.float32)
+        block: sparse.vstack(
+            [matrix, feature_rows[block]],
+            format="csr",
+            dtype=np.float32,
+        )
         for block, matrix in engine.X.items()
     }
     expanded_engine = MovieRecommender(
-        prepared,
+        expanded_movies,
         expanded_matrices,
         vectorizers,
         weights=engine.weights,
         year_scale=engine.tau,
         missing_penalty=engine.missing_penalty,
     )
-    return engine, row, prepared.iloc[-1], feature_rows, expanded_engine
+    return engine, row, prepared.iloc[0], feature_rows, expanded_engine
 
 
 def _movie_database_values(row, uid, prepared_movie):
@@ -259,15 +299,22 @@ def _atomic_write_added_csv(row, path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_file():
-        existing = pd.read_csv(path, low_memory=False)
+        existing = pd.read_csv(
+            path,
+            low_memory=False,
+            usecols=lambda column: column in model_loader.KEEP_COLUMNS,
+        )
         existing = existing.reindex(columns=model_loader.KEEP_COLUMNS)
     else:
         existing = pd.DataFrame(columns=model_loader.KEEP_COLUMNS)
     addition = pd.DataFrame([row], columns=model_loader.KEEP_COLUMNS)
-    updated = (
-        pd.concat([existing, addition], ignore_index=True)
-        if not existing.empty
-        else addition
+    frames = [
+        frame.dropna(axis=0, how="all").dropna(axis=1, how="all")
+        for frame in (existing, addition)
+        if not frame.empty
+    ]
+    updated = pd.concat(frames, ignore_index=True).reindex(
+        columns=model_loader.KEEP_COLUMNS
     )
     temporary_path = None
     try:
@@ -434,7 +481,10 @@ def _add_movie_to_catalogue_locked(engine, tmdb_movie, db_path, added_path):
     finally:
         connection.close()
 
-    return expanded_engine, "added", str(row["movie_id"])
+    movie_id = str(row["movie_id"])
+    del engine, row, prepared_movie, feature_rows
+    gc.collect()
+    return expanded_engine, "added", movie_id
 
 
 def recommendations_for_new_movie(engine, movie_id):

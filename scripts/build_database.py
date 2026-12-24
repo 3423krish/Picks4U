@@ -177,9 +177,12 @@ def build_sqlite(df: pd.DataFrame):
         rating REAL,
         votes REAL,
         poster_path TEXT,
+        backdrop_path TEXT,
         query_ok INTEGER,
         eligible INTEGER,
         is_permanent INTEGER NOT NULL DEFAULT 1,
+        expires_at TEXT,
+        last_updated TEXT,
         quality REAL,
         number_of_seasons INTEGER,
         number_of_episodes INTEGER
