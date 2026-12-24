@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 from copy import deepcopy
@@ -63,6 +64,175 @@ def _empty_artwork():
         "backdrop_url": None,
     }
 
+def save_movie_images(tmdb_id, poster_path=None, backdrop_path=None, db_path=None):
+    """
+    Saves missing poster_path and/or backdrop_path back to picks4u.db.
+    Only stores valid relative TMDB paths (e.g., '/abc123.jpg').
+    """
+    normalized_id = normalize_tmdb_id(tmdb_id)
+    if not normalized_id or not db_path:
+        return
+
+    valid_poster = poster_path if tmdb_image_url(poster_path, "w500") else None
+    valid_backdrop = backdrop_path if tmdb_image_url(backdrop_path, "w1280") else None
+    if not valid_poster and not valid_backdrop:
+        return
+
+    try:
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                """
+                UPDATE movies
+                SET poster_path = COALESCE(NULLIF(poster_path, ''), ?),
+                    backdrop_path = COALESCE(NULLIF(backdrop_path, ''), ?),
+                    last_updated = CURRENT_TIMESTAMP
+                WHERE tmdb_id = ?
+                """,
+                (valid_poster, valid_backdrop, normalized_id),
+            )
+            conn.commit()
+    except sqlite3.Error as error:
+        LOGGER.warning("Could not cache images for tmdb_id %s: %s", normalized_id, error)
+
+def load_live_discover_from_db(db_path, region="IN"):
+    """Return cached live discover shelves from SQLite if valid (not expired)."""
+    if not db_path:
+        return None
+    try:
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT movie_id, tmdb_id, title, media_type, year, release_date,
+                       genres, overview, rating, poster_path, source_primary
+                FROM movies
+                WHERE is_permanent = 0
+                  AND expires_at > CURRENT_TIMESTAMP
+                  AND source_primary LIKE ?
+                ORDER BY uid ASC
+                """,
+                (f"tmdb_live:{region}:%",),
+            ).fetchall()
+    except sqlite3.Error as error:
+        LOGGER.warning("Could not read live discover cache from SQLite: %s", error)
+        return None
+
+    if not rows:
+        return None
+
+    shelves = {"trending": [], "new_movies": [], "new_series": []}
+    for row in rows:
+        # source_primary format: "tmdb_live:IN:trending"
+        parts = (row["source_primary"] or "").split(":")
+        shelf = parts[2] if len(parts) == 3 else None
+        if shelf not in shelves:
+            continue
+        poster_path = row["poster_path"]
+        tmdb_id = int(row["tmdb_id"]) if str(row["tmdb_id"]).isdigit() else row["tmdb_id"]
+        shelves[shelf].append({
+            "movie_id": f"tmdb:{tmdb_id}",
+            "tmdb_id": int(row["tmdb_id"]) if str(row["tmdb_id"]).isdigit() else row["tmdb_id"],
+            "title": row["title"],
+            "release_year": row["year"],
+            "year": row["year"],
+            "release_date": row["release_date"],
+            "genres": json.loads(row["genres"]) if row["genres"] else [],
+            "overview": row["overview"] or "",
+            "vote_average": row["rating"],
+            "rating": row["rating"],
+            "poster_path": poster_path,
+            "poster_url": tmdb_image_url(poster_path, "w500"),
+            "media_type": row["media_type"],
+            "source": "tmdb_live",
+        })
+
+    if not any(shelves.values()):
+        return None
+    return shelves
+
+
+def save_live_discover_to_db(db_path, shelves, region="IN", ttl_hours=24):
+    """Clear expired temporary rows for this region and store fresh 24-hour discovery rows."""
+    if not db_path or not isinstance(shelves, dict):
+        return
+    try:
+        with sqlite3.connect(str(db_path)) as conn:
+            # 1. Delete expired temporary rows (never touch is_permanent = 1)
+            conn.execute(
+                """
+                DELETE FROM movies
+                WHERE is_permanent = 0
+                  AND (expires_at <= CURRENT_TIMESTAMP OR source_primary LIKE ?)
+                """,
+                (f"tmdb_live:{region}:%",),
+            )
+
+            # 2. Insert fresh shelf items with a 24-hour expiry
+            seen_ids = set()
+            for shelf_name in ("trending", "new_movies", "new_series"):
+                source_tag = f"tmdb_live:{region}:{shelf_name}"
+                for item in shelves.get(shelf_name, []):
+                    tmdb_id = normalize_tmdb_id(item.get("tmdb_id"))
+                    if not tmdb_id:
+                        continue
+                    # Unique movie_id per shelf so the same movie can be in trending + new_movies
+                    # without colliding with permanent rows in movies table
+                    temp_movie_id = f"tmp:{region}:{shelf_name}:{tmdb_id}"
+                    if temp_movie_id in seen_ids:
+                        continue
+                    seen_ids.add(temp_movie_id)
+
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO movies (
+                            movie_id, source_primary, tmdb_id, title, media_type,
+                            year, release_date, genres, overview, rating,
+                            poster_path, is_permanent, expires_at, last_updated
+                        )
+                        VALUES (
+                            ?, ?, ?, ?, ?,
+                            ?, ?, ?, ?, ?,
+                            ?, 0, datetime('now', ?), CURRENT_TIMESTAMP
+                        )
+                        """,
+                        (
+                            temp_movie_id,
+                            source_tag,
+                            tmdb_id,
+                            item.get("title") or "Untitled",
+                            item.get("media_type") or "movie",
+                            item.get("year"),
+                            item.get("release_date"),
+                            json.dumps(item.get("genres") or []),
+                            item.get("overview") or "",
+                            item.get("rating"),
+                            item.get("poster_path"),
+                            f"+{int(ttl_hours)} hours",
+                        ),
+                    )
+            conn.commit()
+    except sqlite3.Error as error:
+        LOGGER.warning("Could not save live discover cache to SQLite: %s", error)
+
+def find_permanent_movie_id(db_path, tmdb_id):
+    """Return the permanent movie_id if this TMDB ID is already in the catalog."""
+    if not db_path or not tmdb_id:
+        return None
+    try:
+        with sqlite3.connect(str(db_path)) as conn:
+            row = conn.execute(
+                """
+                SELECT movie_id FROM movies
+                WHERE (is_permanent = 1 OR is_permanent IS NULL)
+                  AND tmdb_id = ?
+                LIMIT 1
+                """,
+                (str(tmdb_id),),
+            ).fetchone()
+        return row[0] if row else None
+    except sqlite3.Error as error:
+        LOGGER.warning("Could not check permanent catalog for tmdb_id=%s: %s", tmdb_id, error)
+        return None
 
 class TMDBService:
     CACHE_TTL_SECONDS = 24 * 60 * 60

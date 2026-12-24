@@ -288,14 +288,21 @@ def _atomic_write_added_csv(row, path):
             temporary_path.unlink()
 
 
-def _existing_movie(engine, tmdb_id, title, media_type):
+def _existing_movie(engine, tmdb_id, title, media_type, year=None):
     tmdb_matches = (
         (engine.m["tmdb_id"].map(model_loader._normalise_tmdb_id) == str(tmdb_id))
         & (engine.m["media_type"] == media_type)
     )
-    title_key = _normalized_title(title)
-    title_matches = engine.m["title"].map(_normalized_title) == title_key
-    matches = engine.m.loc[tmdb_matches | title_matches]
+    if year is not None and not pd.isna(year):
+        title_key = _normalized_title(title)
+        title_year_matches = (
+            (engine.m["title"].map(_normalized_title) == title_key)
+            & (pd.to_numeric(engine.m["year"], errors="coerce") == int(year))
+            & (engine.m["media_type"] == media_type)
+        )
+        matches = engine.m.loc[tmdb_matches | title_year_matches]
+    else:
+        matches = engine.m.loc[tmdb_matches]
     if matches.empty:
         return None
     return str(matches.iloc[0]["movie_id"])
@@ -315,7 +322,8 @@ def _add_movie_to_catalogue_locked(engine, tmdb_movie, db_path, added_path):
     """Persist one TMDB movie and its transformed feature rows, then update the engine."""
     tmdb_id = str(tmdb_movie["tmdb_id"])
     media_type = tmdb_movie.get("media_type", "movie")
-    existing_id = _existing_movie(engine, tmdb_id, tmdb_movie["title"], media_type)
+    year = tmdb_movie.get("year")
+    existing_id = _existing_movie(engine, tmdb_id, tmdb_movie["title"], media_type, year=year)
     if existing_id:
         return engine, "exists", existing_id
     if db_path is None:
@@ -332,16 +340,26 @@ def _add_movie_to_catalogue_locked(engine, tmdb_movie, db_path, added_path):
     try:
         connection.execute("BEGIN IMMEDIATE")
         duplicate = connection.execute(
-            "SELECT movie_id FROM movies WHERE tmdb_id = ? AND media_type = ? LIMIT 1",
+            """
+            SELECT movie_id FROM movies
+            WHERE (is_permanent = 1 OR is_permanent IS NULL)
+              AND tmdb_id = ? AND media_type = ?
+            LIMIT 1
+            """,
             (tmdb_id, media_type),
         ).fetchone()
-        if duplicate is None:
+        if duplicate is None and year is not None and not pd.isna(year):
             title_key = _normalized_title(tmdb_movie["title"])
             duplicate = next(
                 (
                     (movie_id,)
                     for movie_id, existing_title in connection.execute(
-                        "SELECT movie_id, title FROM movies"
+                        """
+                        SELECT movie_id, title FROM movies
+                        WHERE (is_permanent = 1 OR is_permanent IS NULL)
+                          AND year = ? AND media_type = ?
+                        """,
+                        (int(year), media_type),
                     )
                     if _normalized_title(existing_title) == title_key
                 ),
@@ -351,7 +369,9 @@ def _add_movie_to_catalogue_locked(engine, tmdb_movie, db_path, added_path):
             connection.rollback()
             return engine, "exists", str(duplicate[0])
 
-        uid = connection.execute("SELECT COALESCE(MAX(uid), -1) + 1 FROM movies").fetchone()[0]
+        uid = connection.execute(
+            "SELECT COALESCE(MAX(uid), -1) + 1 FROM movies WHERE is_permanent = 1 OR is_permanent IS NULL"
+        ).fetchone()[0]
         if uid != engine.N:
             raise ValueError("The database and in-memory catalog are out of sync.")
         connection.execute("""
@@ -361,14 +381,28 @@ def _add_movie_to_catalogue_locked(engine, tmdb_movie, db_path, added_path):
             )
         """)
         values = _movie_database_values(row, uid, prepared_movie)
+        # If a temporary discovery row is already using this permanent uid, move it to the end
+        occupant = connection.execute(
+            "SELECT is_permanent FROM movies WHERE uid = ?",
+            (uid,),
+        ).fetchone()
+        if occupant is not None and occupant[0] == 0:
+            next_free_uid = connection.execute(
+                "SELECT COALESCE(MAX(uid), -1) + 1 FROM movies"
+            ).fetchone()[0]
+            connection.execute(
+                "UPDATE movies SET uid = ? WHERE uid = ?",
+                (next_free_uid, uid),
+            )
         connection.execute("""
             INSERT INTO movies (
                 uid, movie_id, source_primary, tmdb_id, imdb_id, title, original_title,
                 media_type, year, release_date, runtime, genres, genres_recommender,
                 keywords, overview, tagline, director, directors, cast_top10,
                 languages_available, primary_language, rating, votes, poster_path,
-                query_ok, eligible, quality, number_of_seasons, number_of_episodes
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                query_ok, eligible, quality, number_of_seasons, number_of_episodes,
+                is_permanent
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
         """, values)
         connection.execute(
             "INSERT INTO movie_feature_rows (uid, vectors_json) VALUES (?, ?)",

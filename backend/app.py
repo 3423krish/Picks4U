@@ -22,7 +22,15 @@ from .suggestions import (
     send_email,
     validate_suggestion,
 )
-from .tmdb_service import TMDBService, TMDBServiceError, normalize_tmdb_id, tmdb_image_url
+from .tmdb_service import (
+    TMDBService,
+    TMDBServiceError,
+    load_live_discover_from_db,
+    normalize_tmdb_id,
+    save_live_discover_to_db,
+    save_movie_images,
+    tmdb_image_url,
+)
 from .soundtrack_service import SoundtrackService, SoundtrackServiceError
 from .admin_link import (
     PasswordRateLimiter,
@@ -436,6 +444,17 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         if not lookup_limiter.allow(request.remote_addr or "unknown"):
             return _error("Too many TMDB lookups. Please try again later.", 429)
         service = current_app.config["TMDB_SERVICE"]
+        db_path = current_app.config.get("MOVIE_DB_PATH")
+        region = request.args.get("region", "IN").strip().upper()
+        if not re.fullmatch(r"[A-Z]{2}", region):
+            return _error("region must be a two-letter country code.", 400)
+
+        # 1. Serve directly from SQLite (0 TMDB API calls for 24 hours)
+        cached = load_live_discover_from_db(db_path, region=region)
+        if cached is not None:
+            return jsonify({"available": True, "cached": True, **cached})
+
+        # 2. Only hit TMDB when expired or missing
         if not getattr(service, "configured", False):
             return jsonify({
                 "available": False,
@@ -443,14 +462,16 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                 "new_movies": [],
                 "new_series": [],
             })
-        region = request.args.get("region", "IN").strip().upper()
         try:
             results = service.get_live_discover(region=region)
         except ValueError as error:
             return _error(str(error), 400)
         except TMDBServiceError as error:
             return _error(str(error), error.status_code)
-        return jsonify({"available": True, **results})
+
+        # 3. Save fresh shelves into picks4u.db for the next 24 hours
+        save_live_discover_to_db(db_path, results, region=region, ttl_hours=24)
+        return jsonify({"available": True, "cached": False, **results})
 
     @app.route("/api/admin/link", methods=["GET"])
     def get_admin_link():
@@ -497,6 +518,7 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                 "recommendable": int(eligible_counts[index]),
             }
             for name, index in engine.lang_idx.items()
+            if int(eligible_counts[index]) > 0
         ]
         results.sort(key=lambda item: (-item["movies"], item["name"].casefold()))
         return jsonify({"count": len(results), "languages": results})
@@ -576,9 +598,10 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         has_more = len(movie_rows) > limit
         movie_rows = movie_rows[:limit]
 
+        artworks = _resolve_artworks_fast(movie_rows, current_app.config["TMDB_SERVICE"])
         results = []
-        for movie in movie_rows:
-            details = _movie_details(movie)
+        for movie, movie_artwork in zip(movie_rows, artworks):
+            details = _movie_details(movie, movie_artwork)
             results.append({
                 key: details[key]
                 for key in [
@@ -618,6 +641,47 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                 return _error(str(error), error.status_code)
             if details is None:
                 return _error("TMDB title details were not found.", 404)
+
+            # Promote this clicked live/discovery title into the permanent catalog in the background
+            if details.get("adult") is not True:
+                tmdb_id_str, media_type = live_identity
+                already_in_catalog = (
+                    (engine.m["tmdb_id"].map(normalize_tmdb_id) == tmdb_id_str)
+                    & (engine.m["media_type"] == media_type)
+                ).any()
+                if not already_in_catalog:
+                    try:
+                        _queue_catalogue_addition(
+                            current_app._get_current_object(),
+                            {
+                                "title": details.get("title") or "Untitled",
+                                "tmdb_id": int(tmdb_id_str),
+                                "media_type": media_type,
+                            },
+                        )
+                        if not already_in_catalog:
+                            try:
+                                job = _queue_catalogue_addition(
+                                    current_app._get_current_object(),
+                                    {
+                                        "title": details.get("title") or "Untitled",
+                                        "tmdb_id": int(tmdb_id_str),
+                                        "media_type": media_type,
+                                    },
+                                )
+                            except RuntimeError:
+                                LOGGER.warning(
+                                    "Could not queue background catalog addition for %s:%s",
+                                    media_type,
+                                    tmdb_id_str,
+                                )
+                    except RuntimeError:
+                        LOGGER.warning(
+                            "Could not queue background catalog addition for %s:%s",
+                            media_type,
+                            tmdb_id_str,
+                        )
+
             return jsonify(details)
         movie = engine.m.iloc[index]
         tmdb_service = current_app.config["TMDB_SERVICE"]
@@ -629,6 +693,24 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
             media_type=_json_value(movie.get("media_type")) or "movie",
             original_title=movie.get("original_title"),
         )
+        db_path = current_app.config.get("MOVIE_DB_PATH")
+        tmdb_id = normalize_tmdb_id(_json_value(movie.get("tmdb_id")))
+        if db_path and tmdb_id and artwork and (
+            not _json_value(movie.get("poster_path"))
+            or not _json_value(movie.get("backdrop_path"))
+        ):
+            save_movie_images(
+                tmdb_id,
+                poster_path=artwork.get("poster_path"),
+                backdrop_path=artwork.get("backdrop_path"),
+                db_path=db_path,
+            )
+            if artwork.get("poster_path") and not _json_value(movie.get("poster_path")):
+                if "poster_path" in engine.m.columns:
+                    engine.m.iat[index, engine.m.columns.get_loc("poster_path")] = artwork["poster_path"]
+            if artwork.get("backdrop_path") and not _json_value(movie.get("backdrop_path")):
+                if "backdrop_path" in engine.m.columns:
+                    engine.m.iat[index, engine.m.columns.get_loc("backdrop_path")] = artwork["backdrop_path"]
         return jsonify(_movie_details(movie, artwork))
 
     @app.route("/api/movie/<movie_id>/songs", methods=["GET"])

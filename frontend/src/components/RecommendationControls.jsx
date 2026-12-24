@@ -136,24 +136,24 @@ function RecommendationControls({ options, onChange, onSubmit, isLoading, submit
         )}
         {languageState.status === 'success' && (
           <div className="language-options" aria-label="Available languages">
-            {languages.map((language) => {
-              const selected = selectedLanguages.includes(language.name)
-              const tooFewMovies = language.recommendable < 50
-              const limitReached = !selected && selectedLanguages.length >= 5
-              return (
-                <button
-                  className={`language-chip${selected ? ' language-chip--selected' : ''}`}
-                  key={language.id}
-                  type="button"
-                  aria-pressed={selected}
-                  disabled={!selected && (tooFewMovies || limitReached)}
-                  title={tooFewMovies ? 'Fewer than 50 recommendable titles in this language.' : undefined}
-                  onClick={() => toggleLanguage(language.name)}
-                >
-                  {language.name} · {language.movies.toLocaleString()}
-                </button>
-              )
-            })}
+            {languages
+              .filter((language) => language.recommendable >= 50)
+              .map((language) => {
+                const selected = selectedLanguages.includes(language.name)
+                const limitReached = !selected && selectedLanguages.length >= 5
+                return (
+                  <button
+                    className={`language-chip${selected ? ' language-chip--selected' : ''}`}
+                    key={language.id}
+                    type="button"
+                    aria-pressed={selected}
+                    disabled={!selected && limitReached}
+                    onClick={() => toggleLanguage(language.name)}
+                  >
+                    {language.name} · {language.movies.toLocaleString()}
+                  </button>
+                )
+              })}
           </div>
         )}
         {selectedLanguages.length === 5 && <p className="control-help">You can select up to five languages.</p>}

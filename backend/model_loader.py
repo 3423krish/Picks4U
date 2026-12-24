@@ -178,7 +178,10 @@ def _load_from_sqlite_and_artifacts(db_path: Path, artifacts_dir: Path):
     )
 
     with sqlite3.connect(str(db_path)) as conn:
-        df = pd.read_sql_query("SELECT * FROM movies ORDER BY uid ASC", conn)
+        df = pd.read_sql_query(
+            "SELECT * FROM movies WHERE is_permanent = 1 OR is_permanent IS NULL ORDER BY uid ASC",
+            conn,
+        )
 
     # Map SQLite columns back to prepare_catalogue expected raw columns
     df["directors_recommender"] = df["directors"]

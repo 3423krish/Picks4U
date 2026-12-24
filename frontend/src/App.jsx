@@ -449,7 +449,7 @@ function App() {
     ) return
 
     pendingDetailsScrollRef.current = 0
-    detailsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    detailsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }, [detailsStatus, selectionVersion])
 
   function handleSelectMovie(movieId, selectedMediaType) {
@@ -758,7 +758,7 @@ function App() {
             />
           </form>
 
-          {!normalizedQuery && (
+          {!normalizedQuery && !selectedId && (
             <StatusMessage kind="empty" title={`Start with a ${mediaType === 'tv' ? 'series' : mediaType === 'all' ? 'title' : 'movie'} title`}>
               Search the catalogue to explore a pick and build a recommendation.
             </StatusMessage>
