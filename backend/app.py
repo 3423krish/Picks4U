@@ -1,4 +1,4 @@
-import json
+﻿import json
 import logging
 import os
 import re
@@ -473,8 +473,9 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         elif field == "title":
             query_builder = query_builder.ilike("title", f"%{query}%")
         else:
-            query_builder = query_builder.text_search(
-                "fts", query, options={"type": "websearch"}
+            safe_q = query.replace("%", r"\%").replace("_", r"\_").replace(",", " ")
+            query_builder = query_builder.or_(
+                f"title.ilike.%{safe_q}%,cast_top10.ilike.%{safe_q}%,directors.ilike.%{safe_q}%"
             )
         response = (
             query_builder.order("votes", desc=True)
