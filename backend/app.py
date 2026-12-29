@@ -623,45 +623,87 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         if requested_type == "same":
             requested_type = (seed.get("media_type") if seed else identity[1]) or "movie"
 
-        if seed is not None:
-            recommendation_rows = (
-                supabase.table("movie_recommendations")
-                .select("recommended_movie_id,score,rank_order")
-                .eq("movie_id", movie_id)
-                .order("rank_order", desc=False)
-                .limit(n)
-                .execute()
-                .data
-                or []
+        selected_langs = [
+            l.strip() for l in (payload.get("languages") or []) if l.strip()
+        ]
+        if payload.get("language"):
+            selected_langs.append(payload["language"].strip())
+        diversify = bool(payload.get("diversify", False))
+        language_balance = bool(payload.get("language_balance", False))
+        seed_genres = set(_list_value(seed.get("genres"))) if seed else set()
+
+        # Fetch a slightly larger pool when re-ranking for diversity
+        fetch_limit = min(max(n * 3, 30), 50) if (diversify or language_balance) else n
+
+        recommendation_rows = (
+            supabase.rpc(
+                "get_recommendations",
+                {
+                    "p_movie_id": movie_id,
+                    "p_media_type": requested_type,
+                    "p_languages": selected_langs or None,
+                    "p_limit": fetch_limit,
+                },
             )
-        else:
-            recommendation_rows = []
+            .execute()
+            .data
+            or []
+        ) if seed is not None else []
 
         if recommendation_rows:
-            ids = [row["recommended_movie_id"] for row in recommendation_rows]
-            metadata = (
-                supabase.table("movies")
-                .select("*")
-                .in_("movie_id", ids)
-                .execute()
-                .data
-                or []
-            )
-            by_id = {row["movie_id"]: row for row in metadata}
-            ordered = [
-                (by_id[item["recommended_movie_id"]], item["score"])
-                for item in recommendation_rows
-                if item["recommended_movie_id"] in by_id
-                and (
-                    requested_type == "all"
-                    or by_id[item["recommended_movie_id"]].get("media_type") == requested_type
-                )
-            ]
-            result_movies = [movie for movie, _score in ordered]
+            candidates = []
+            for row in recommendation_rows:
+                rec_genres = set(_list_value(row.get("genres")))
+                shared = sorted(seed_genres & rec_genres)
+                plang = (row.get("primary_language") or "").strip()
+                why_parts = []
+                if shared:
+                    why_parts.append(f"Shared genres: {', '.join(shared[:2])}")
+                if plang:
+                    why_parts.append(plang)
+                why = " · ".join(why_parts) or "Similar profile"
+                candidates.append((
+                    float(row.get("final_score") or row.get("base_score") or 0.0),
+                    row,
+                    why,
+                    rec_genres,
+                    plang.casefold(),
+                ))
+
+            # Lightweight MMR / language-balance re-ranking in Python
+            if diversify or language_balance:
+                picked = []
+                used_langs = {}
+                remaining = list(candidates)
+                while remaining and len(picked) < n:
+                    best_idx = 0
+                    best_adj = -1.0
+                    for idx, (score, row, why, gset, plang) in enumerate(remaining):
+                        penalty = 0.0
+                        if diversify and picked:
+                            max_ov = max(
+                                len(gset & p[3]) / max(len(gset | p[3]), 1)
+                                for p in picked
+                            )
+                            penalty += 0.15 * max_ov
+                        if language_balance and plang:
+                            penalty += 0.08 * used_langs.get(plang, 0)
+                        if score - penalty > best_adj:
+                            best_adj = score - penalty
+                            best_idx = idx
+                    chosen = remaining.pop(best_idx)
+                    picked.append(chosen)
+                    if chosen[4]:
+                        used_langs[chosen[4]] = used_langs.get(chosen[4], 0) + 1
+                ordered = [(r, s, w) for s, r, w, _, _ in picked]
+            else:
+                ordered = [(r, s, w) for s, r, w, _, _ in candidates[:n]]
+
+            result_movies = [row for row, _score, _why in ordered]
             artworks = _resolve_artworks_fast(result_movies, current_app.config["TMDB_SERVICE"])
             results = []
-            for (movie, score), artwork in zip(ordered, artworks):
-                recommendation = _recommendation_result(movie, score)
+            for (row, score, why), artwork in zip(ordered, artworks):
+                recommendation = _recommendation_result(row, score, why)
                 recommendation["poster_url"] = (
                     artwork.get("poster_url") or recommendation["poster_url"]
                 )
