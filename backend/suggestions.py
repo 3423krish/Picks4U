@@ -1,4 +1,3 @@
-import json
 import html
 import logging
 import os
@@ -9,13 +8,11 @@ import time
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from html.parser import HTMLParser
-from pathlib import Path
 
+from .catalog_db import supabase
 from .tmdb_service import normalize_tmdb_id
 
 LOGGER = logging.getLogger(__name__)
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_LOG_PATH = PROJECT_ROOT / "movie_project" / "data" / "suggestions" / "suggestions.jsonl"
 EMAIL_PATTERN = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,}$")
 _SUGGESTION_LOCK = threading.Lock()
 
@@ -290,27 +287,35 @@ def _is_duplicate(existing, candidate):
     return title_matches and existing.get("year") == candidate["year"]
 
 
-def save_suggestion(record, log_path=None):
-    """Append a suggestion, returning False when a matching record already exists."""
-    path = Path(log_path or os.getenv("SUGGESTIONS_LOG", "") or DEFAULT_LOG_PATH).expanduser()
-    if not path.is_absolute():
-        path = PROJECT_ROOT / path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    entry = {
-        "received_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        **record,
-    }
+def save_suggestion(record, _log_path=None):
+    """Persist a suggestion, returning False when a matching record already exists."""
     with _SUGGESTION_LOCK:
-        if path.is_file():
-            with path.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    try:
-                        existing = json.loads(line)
-                    except json.JSONDecodeError:
-                        LOGGER.warning("Skipping malformed line in suggestion log.")
-                        continue
-                    if isinstance(existing, dict) and _is_duplicate(existing, record):
-                        return False
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        if record.get("tmdb_id") is not None:
+            existing = (
+                supabase.table("suggestions")
+                .select("id")
+                .eq("tmdb_id", record["tmdb_id"])
+                .limit(1)
+                .execute()
+            )
+            if existing.data:
+                return False
+        existing = (
+            supabase.table("suggestions")
+            .select("id,title,year,tmdb_id")
+            .ilike(
+                "title",
+                record["title"].replace("%", r"\%").replace("_", r"\_"),
+            )
+            .limit(20)
+            .execute()
+        )
+        if any(_is_duplicate(row, record) for row in existing.data or []):
+            return False
+        supabase.table("suggestions").insert({
+            "title": record["title"],
+            "year": record["year"],
+            "tmdb_id": record["tmdb_id"],
+            "payload_json": record,
+        }).execute()
     return True

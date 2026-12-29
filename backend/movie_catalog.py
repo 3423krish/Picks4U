@@ -1,6 +1,3 @@
-from .model_loader import KEEP_COLUMNS
-
-
 def _names(values):
     if not isinstance(values, (list, tuple)):
         return []
@@ -15,17 +12,13 @@ def row_from_tmdb(movie):
         languages = str(movie["primary_language"]).strip()
     directors = "|".join(_names(movie.get("directors", [])))
     cast = "|".join(_names(movie.get("cast", []))[:10])
-    row = {column: None for column in KEEP_COLUMNS}
-    row.update({
+    return {
         "movie_id": f"tmdb:{movie['tmdb_id']}",
-        "source_primary": "tmdb",
-        "tmdb_id": movie["tmdb_id"],
-        "media_type": media_type,
-        "number_of_seasons": movie.get("number_of_seasons"),
-        "number_of_episodes": movie.get("number_of_episodes"),
+        "tmdb_id": str(movie["tmdb_id"]),
         "imdb_id": movie.get("imdb_id"),
         "title": movie["title"],
         "original_title": movie.get("original_title"),
+        "media_type": media_type,
         "year": movie.get("year"),
         "release_date": movie.get("release_date"),
         "runtime": movie.get("runtime"),
@@ -36,15 +29,17 @@ def row_from_tmdb(movie):
         "tagline": movie.get("tagline") or "",
         "director": directors,
         "directors": directors,
-        "directors_recommender": directors,
         "cast_top10": cast,
-        "cast_recommender": cast,
         "languages_available": languages,
         "primary_language": movie.get("primary_language"),
         "rating": movie.get("rating"),
         "votes": movie.get("votes"),
         "poster_path": movie.get("poster_path"),
-        "recsys_query_ok": True,
-        "recsys_candidate_default": True,
-    })
-    return row
+        "query_ok": True,
+        "eligible": True,
+        "quality": 0,
+        "number_of_seasons": movie.get("number_of_seasons"),
+        "number_of_episodes": movie.get("number_of_episodes"),
+        "is_permanent": True,
+        "backdrop_path": movie.get("backdrop_path"),
+    }

@@ -53,10 +53,10 @@ movie_project/data/user_added/
 suggestions*.jsonl
 
 # Keep only the verified database, precomputed artifacts, and compact catalogue in final.
-/movie_project/data/final/*
-!/movie_project/data/final/movies_model_ready.csv.gz
-!/movie_project/data/final/picks4u.db
-!/movie_project/data/final/artifacts/
-!/movie_project/data/final/artifacts/*.npz
-!/movie_project/data/final/artifacts/feature_vectorizers.pkl
+movie_project/data/final/picks4u.db
+movie_project/data/final/artifacts/
+movie_project/data/final/*.csv.gz
+*.pkl
+*.npz
+*.db
 movie_project/data/raw/*.jsonl

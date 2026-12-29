@@ -1,11 +1,12 @@
 import json
 import re
-import sqlite3
 import threading
 import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+from .catalog_db import supabase
 
 
 ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
@@ -162,22 +163,8 @@ def _year_value(year):
 
 
 class SoundtrackService:
-    def __init__(self, db_path):
-        self.db_path = str(db_path)
+    def __init__(self, _client=None):
         self._lock = threading.RLock()
-
-    def _connect(self):
-        conn = sqlite3.connect(self.db_path, timeout=10)
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS movie_soundtracks (
-                movie_id TEXT PRIMARY KEY,
-                payload_json TEXT NOT NULL,
-                fetched_at TEXT NOT NULL
-            )
-            """
-        )
-        return conn
 
     def _cached(self, cache_key, legacy_cache_key=None):
         cache_keys = (cache_key,)
@@ -185,44 +172,25 @@ class SoundtrackService:
             cache_keys += tuple(legacy_cache_key)
         elif legacy_cache_key is not None:
             cache_keys += (legacy_cache_key,)
-        try:
-            conn = self._connect()
-            try:
-                for key in cache_keys:
-                    row = conn.execute(
-                        "SELECT payload_json FROM movie_soundtracks WHERE movie_id = ?",
-                        (str(key),),
-                    ).fetchone()
-                    if row:
-                        break
-            finally:
-                conn.close()
-            return json.loads(row[0]) if row else None
-        except (sqlite3.Error, ValueError):
+        response = (
+            supabase.table("movie_soundtracks")
+            .select("payload_json")
+            .in_("movie_id", [str(key) for key in cache_keys])
+            .limit(1)
+            .execute()
+        )
+        if not response.data:
             return None
+        payload = response.data[0].get("payload_json")
+        if isinstance(payload, str):
+            try:
+                return json.loads(payload)
+            except json.JSONDecodeError as error:
+                raise SoundtrackServiceError("The saved soundtrack response is invalid.") from error
+        return payload
 
     def _cached_series(self, cache_key, legacy_cache_keys):
-        cached = self._cached(cache_key)
-        if cached is not None:
-            return cached
-        for legacy_key in legacy_cache_keys:
-            cached = self._cached(legacy_key)
-            if cached is None:
-                continue
-            # Legacy TV cache entries predate exact-title and season-aware matching.
-            try:
-                conn = self._connect()
-                try:
-                    conn.execute(
-                        "DELETE FROM movie_soundtracks WHERE movie_id = ?",
-                        (str(legacy_key),),
-                    )
-                    conn.commit()
-                finally:
-                    conn.close()
-            except sqlite3.Error:
-                pass
-        return None
+        return self._cached(cache_key, legacy_cache_keys)
 
     @staticmethod
     def _request_json(url, params):
@@ -538,24 +506,12 @@ class SoundtrackService:
             except SoundtrackServiceError:
                 return {"movie_id": str(movie_id), "album": None, "tracks": []}
             result = {"movie_id": str(movie_id), **payload}
-            try:
-                conn = self._connect()
-                try:
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO movie_soundtracks
-                            (movie_id, payload_json, fetched_at)
-                        VALUES (?, ?, ?)
-                        """,
-                        (
-                            cache_key,
-                            json.dumps(result, ensure_ascii=False),
-                            datetime.now(timezone.utc).isoformat(),
-                        ),
-                    )
-                    conn.commit()
-                finally:
-                    conn.close()
-            except sqlite3.Error:
-                pass
+            supabase.table("movie_soundtracks").upsert(
+                {
+                    "movie_id": cache_key,
+                    "payload_json": result,
+                    "fetched_at": datetime.now(timezone.utc).isoformat(),
+                },
+                on_conflict="movie_id",
+            ).execute()
             return result
