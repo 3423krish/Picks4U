@@ -60,3 +60,5 @@ movie_project/data/final/*.csv.gz
 *.npz
 *.db
 movie_project/data/raw/*.jsonl
+movie_project/data/final/check_db.py
+movie_project/data/final/migrate_db.py
