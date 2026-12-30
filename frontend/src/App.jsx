@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { imageAssets } from './config/imageAssets.js'
 import './App.css'
+import ServerWakeOverlay from './components/ServerWakeOverlay.jsx'
 import AuthModal from './components/AuthModal.jsx'
 import Hero from './components/Hero.jsx'
 import MovieLibrary from './components/MovieLibrary.jsx'
@@ -226,6 +227,8 @@ function App() {
   const detailsRef = useRef(null)
   const libraryRef = useRef(null)
   const healthPingStartedRef = useRef(false)
+  const [serverStatus, setServerStatus] = useState('online') // 'online' | 'sleeping' | 'waking'
+  const wakePollRef = useRef(null)
   const recommendationAttemptRef = useRef(0)
   const [selectionVersion, setSelectionVersion] = useState(0)
   const selectionVersionRef = useRef(0)
@@ -262,9 +265,49 @@ function App() {
   useEffect(() => {
     if (healthPingStartedRef.current) return
     healthPingStartedRef.current = true
-    fetch('/api/health', { method: 'GET', cache: 'no-store' })
-      .catch((error) => console.warn('Backend wake-up ping failed.', error))
+    const controller = new AbortController()
+    const timeout = window.setTimeout(() => controller.abort(), 3500)
+
+    fetch('/api/health', { method: 'GET', cache: 'no-store', signal: controller.signal })
+      .then((res) => {
+        window.clearTimeout(timeout)
+        if (!res.ok) setServerStatus('sleeping')
+      })
+      .catch(() => {
+        window.clearTimeout(timeout)
+        setServerStatus('sleeping')
+      })
+
+    return () => {
+      window.clearTimeout(timeout)
+      controller.abort()
+    }
   }, [])
+
+  useEffect(() => () => {
+    if (wakePollRef.current) window.clearInterval(wakePollRef.current)
+  }, [])
+
+  function handleWakeServer() {
+    setServerStatus('waking')
+    const checkHealth = () => {
+      fetch('/api/health', { method: 'GET', cache: 'no-store' })
+        .then((res) => {
+          if (!res.ok) return
+          if (wakePollRef.current) {
+            window.clearInterval(wakePollRef.current)
+            wakePollRef.current = null
+          }
+          setServerStatus('online')
+          setLiveDiscoverAttempt((attempt) => attempt + 1)
+        })
+        .catch(() => {})
+    }
+    checkHealth()
+    if (!wakePollRef.current) {
+      wakePollRef.current = window.setInterval(checkHealth, 3000)
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController()
@@ -686,6 +729,7 @@ function App() {
 
   return (
     <div className="app-shell" id="home">
+      <ServerWakeOverlay status={serverStatus} onWake={handleWakeServer} />
       <Navbar
         query={query}
         onQueryChange={handleSearchQueryChange}

@@ -3548,3 +3548,288 @@ button.suggestion-job__message,
     width: 100%;
   }
 }
+
+.wake-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  overflow: hidden;
+  background: radial-gradient(circle at center, rgba(7, 26, 20, 0.92), rgba(6, 6, 7, 0.96));
+  backdrop-filter: blur(14px);
+}
+
+.wake-stage {
+  position: relative;
+  width: min(820px, 100%);
+  display: grid;
+  place-items: center;
+}
+
+/* Wires SVG behind the card */
+.wake-wires {
+  position: absolute;
+  inset: 50% auto auto 50%;
+  width: 100%;
+  max-width: 820px;
+  height: 320px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  opacity: 0.7;
+}
+
+.wire-track {
+  fill: none;
+  stroke: rgba(194, 166, 106, 0.18);
+  stroke-width: 2.5;
+}
+
+.wire-pulse {
+  fill: none;
+  stroke: #e7d9b5;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-dasharray: 28 240;
+  stroke-dashoffset: 268;
+  filter: drop-shadow(0 0 6px rgba(231, 217, 181, 0.85));
+  opacity: 0.45;
+}
+
+.wake-wires--active .wire-pulse {
+  opacity: 1;
+  animation: wire-flow 1.4s linear infinite;
+}
+
+.wake-wires--active .wire-pulse--2 { animation-delay: 0.35s; }
+.wake-wires--active .wire-pulse--3 { animation-delay: 0.7s; }
+.wake-wires--active .wire-pulse--out-1 { animation-delay: 0.55s; }
+.wake-wires--active .wire-pulse--out-2 { animation-delay: 0.9s; }
+.wake-wires--active .wire-pulse--out-3 { animation-delay: 1.15s; }
+
+/* Card */
+.wake-card {
+  position: relative;
+  z-index: 2;
+  width: min(460px, 100%);
+  padding: 36px 32px;
+  text-align: center;
+  border-radius: 20px;
+  background: linear-gradient(160deg, rgba(7, 26, 20, 0.97), rgba(6, 6, 7, 0.98));
+  border: 1px solid rgba(194, 166, 106, 0.38);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72), 0 0 40px rgba(194, 166, 106, 0.08);
+  transition: transform 0.15s ease, box-shadow 0.25s ease;
+}
+
+.wake-card--spark {
+  transform: scale(1.015);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72), 0 0 48px rgba(231, 217, 181, 0.28);
+}
+
+.wake-card h2 {
+  margin: 10px 0 10px;
+  color: #e7d9b5;
+  font-size: 1.65rem;
+}
+
+.wake-subtitle {
+  min-height: 2.8em;
+  margin: 0 auto 22px;
+  color: rgba(231, 217, 181, 0.8);
+  line-height: 1.55;
+}
+
+/* Interactive chomping engine core */
+.wake-engine {
+  position: relative;
+  width: 72px;
+  height: 72px;
+  margin: 0 auto 14px;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 999px;
+  background: rgba(6, 6, 7, 0.65);
+  cursor: pointer;
+  outline: none;
+}
+
+.wake-engine__ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  border: 2px solid rgba(194, 166, 106, 0.32);
+}
+
+.wake-engine--active .wake-engine__ring {
+  border-top-color: #e7d9b5;
+  border-right-color: #c2a66a;
+  animation: wake-spin 1.15s linear infinite;
+}
+
+.wake-engine__core {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #e7d9b5, #c2a66a);
+  box-shadow: 0 0 22px rgba(217, 201, 159, 0.65);
+}
+
+.wake-engine__jaw {
+  position: absolute;
+  left: 50%;
+  width: 26px;
+  height: 6px;
+  border-radius: 4px;
+  background: #e7d9b5;
+  opacity: 0;
+  transform: translateX(-50%);
+}
+
+.wake-engine--active .wake-engine__jaw--top {
+  top: 18px;
+  opacity: 0.9;
+  animation: chomp-top 0.95s ease-in-out infinite;
+}
+
+.wake-engine--active .wake-engine__jaw--bottom {
+  bottom: 18px;
+  opacity: 0.9;
+  animation: chomp-bottom 0.95s ease-in-out infinite;
+}
+
+.wake-engine--pulse {
+  transform: scale(1.12);
+}
+
+/* Sparks on tap */
+.wake-sparks i {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: #e7d9b5;
+  animation: spark-pop 0.55s ease-out forwards;
+}
+
+.wake-sparks i:nth-child(1) { --ang: 0deg; }
+.wake-sparks i:nth-child(2) { --ang: 60deg; }
+.wake-sparks i:nth-child(3) { --ang: 120deg; }
+.wake-sparks i:nth-child(4) { --ang: 180deg; }
+.wake-sparks i:nth-child(5) { --ang: 240deg; }
+.wake-sparks i:nth-child(6) { --ang: 300deg; }
+
+/* Letter-eating conveyor belt */
+.wake-conveyor {
+  position: relative;
+  height: 28px;
+  margin: 0 auto 14px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  color: #e7d9b5;
+}
+
+.wake-token {
+  position: absolute;
+  animation: eat-in 1.9s cubic-bezier(0.55, 0, 0.75, 0.4) forwards;
+}
+
+.wake-spit {
+  position: absolute;
+  color: #c2a66a;
+  font-size: 0.75rem;
+  opacity: 0;
+  animation: spit-out 1.9s ease-out forwards;
+}
+
+.wake-button {
+  min-width: 210px;
+}
+
+.wake-progress {
+  width: 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(194, 166, 106, 0.16);
+}
+
+.wake-progress__bar {
+  display: block;
+  width: 40%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #c2a66a, #e7d9b5, #c2a66a);
+  animation: wake-slide 1.5s ease-in-out infinite;
+}
+
+.wake-boost-btn {
+  margin-top: 14px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(194, 166, 106, 0.35);
+  background: rgba(194, 166, 106, 0.08);
+  color: #e7d9b5;
+  font-size: 0.8rem;
+  cursor: pointer;
+  transition: background 0.2s ease, border-color 0.2s ease, transform 0.12s ease;
+}
+
+.wake-boost-btn:hover {
+  background: rgba(194, 166, 106, 0.2);
+  border-color: rgba(231, 217, 181, 0.65);
+}
+
+.wake-boost-btn:active {
+  transform: scale(0.96);
+}
+
+@keyframes wire-flow {
+  from { stroke-dashoffset: 268; }
+  to { stroke-dashoffset: -268; }
+}
+
+@keyframes chomp-top {
+  0%, 100% { transform: translate(-50%, 0); }
+  50% { transform: translate(-50%, 8px); }
+}
+
+@keyframes chomp-bottom {
+  0%, 100% { transform: translate(-50%, 0); }
+  50% { transform: translate(-50%, -8px); }
+}
+
+@keyframes eat-in {
+  0% { transform: translateX(-140px) scale(1); opacity: 0; }
+  18% { opacity: 1; }
+  48% { transform: translateX(0) scale(0.25); opacity: 1; }
+  55%, 100% { transform: translateX(0) scale(0); opacity: 0; }
+}
+
+@keyframes spit-out {
+  0%, 48% { transform: translateX(0) scale(0.2); opacity: 0; }
+  60% { opacity: 1; }
+  100% { transform: translateX(130px) scale(1.1); opacity: 0; }
+}
+
+@keyframes spark-pop {
+  from { transform: translate(-50%, -50%) rotate(var(--ang)) translateX(10px) scale(1); opacity: 1; }
+  to { transform: translate(-50%, -50%) rotate(var(--ang)) translateX(46px) scale(0); opacity: 0; }
+}
+
+@keyframes wake-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes wake-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
+}
