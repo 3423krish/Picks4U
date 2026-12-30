@@ -958,6 +958,11 @@ function App() {
                       <div className="results-subheading">
                         <h3>Picked for you</h3>
                       </div>
+                      {recommendations.some((item) => item.Why === 'TMDB recommendation') && (
+                        <p className="control-help recommendation-preview-note" role="status">
+                          Showing quick picks based on this title’s details. Full Picks4U recommendations—with deeper language and mood filters—will unlock once it’s indexed in our catalogue.
+                        </p>
+                      )}
                       <MovieGrid
                         movies={recommendations}
                         variant="recommendation"

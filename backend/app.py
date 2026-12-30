@@ -628,6 +628,18 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
             identity = _live_movie_identity(movie_id, payload.get("seed_media_type"))
             if identity is None:
                 return _error(f"Movie '{movie_id}' was not found.", 404)
+            if auto_catalog_add_enabled():
+                service = current_app.config["TMDB_SERVICE"]
+
+                def add_live_movie_to_catalogue():
+                    try:
+                        tmdb_movie = service.get_movie_for_suggestion(identity[0], identity[1])
+                        if tmdb_movie and tmdb_movie.get("adult") is not True:
+                            add_movie_to_catalogue(tmdb_movie)
+                    except Exception:
+                        LOGGER.exception("Could not automatically add live recommendation seed.")
+
+                threading.Thread(target=add_live_movie_to_catalogue, daemon=True).start()
         requested_type = media_type
         if requested_type == "same":
             requested_type = (seed.get("media_type") if seed else identity[1]) or "movie"
@@ -863,17 +875,96 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                     service,
                     identity[0],
                     identity[1],
-                    limit=min(n * 2, 50),
+                    limit=min(n * 3, 50),
                 )
             except ValueError as error:
                 return _error(str(error), 400)
             except TMDBServiceError as error:
                 return _error(str(error), error.status_code)
+            
+            filtered_rows = [
+                item for item in tmdb_rows
+                if requested_type == "all" or item.get("media_type") == requested_type
+            ]
+            lang_code_map = {
+                "hi": "hindi", "en": "english", "ta": "tamil", "te": "telugu",
+                "ml": "malayalam", "kn": "kannada", "bn": "bengali", "mr": "marathi",
+                "pa": "punjabi", "gu": "gujarati", "ur": "urdu", "ko": "korean",
+                "ja": "japanese", "fr": "french", "es": "spanish", "de": "german",
+            }
+            def _norm_lang(val):
+                s = str(val or "").strip().casefold()
+                return lang_code_map.get(s, s)
+
+            priority_languages = (
+                {_norm_lang(language) for language in selected_langs}
+                if selected_langs
+                else {
+                    "hindi",
+                    "english",
+                    *(
+                        _norm_lang(language)
+                        for language in _list_value(
+                            (seed.get("languages_available") or seed.get("primary_language"))
+                            if seed else []
+                        )
+                    ),
+                }
+            )
+            matching_rows = [
+                item for item in filtered_rows
+                if priority_languages.intersection(
+                    _norm_lang(language)
+                    for language in _list_value(
+                        item.get("languages_available")
+                        or item.get("primary_language")
+                        or item.get("original_language")
+                    )
+                )
+            ]
+            if selected_langs:
+                filtered_rows = matching_rows
+            else:
+                matching_ids = {id(item) for item in matching_rows}
+                filtered_rows = matching_rows + [
+                    item for item in filtered_rows if id(item) not in matching_ids
+                ]
+
+            if selected_langs and len(filtered_rows) < n:
+                existing_ids = {str(item.get("movie_id")) for item in filtered_rows}
+                for lang in selected_langs:
+                    fq = (
+                        supabase.table("movies")
+                        .select(
+                            "movie_id,title,year,media_type,genres,languages_available,"
+                            "primary_language,directors,rating,votes,number_of_seasons,poster_path,quality"
+                        )
+                        .or_(f"primary_language.ilike.%{lang}%,languages_available.ilike.%{lang}%")
+                    )
+                    if requested_type != "all":
+                        fq = fq.eq("media_type", requested_type)
+                    extra = (
+                        fq.order("quality", desc=True)
+                        .order("votes", desc=True)
+                        .limit(n)
+                        .execute()
+                        .data
+                        or []
+                    )
+                    for row in extra:
+                        if str(row["movie_id"]) not in existing_ids:
+                            filtered_rows.append(row)
+                            existing_ids.add(str(row["movie_id"]))
+
             results = [
                 _recommendation_result(item, item.get("rating"), "TMDB recommendation")
-                for item in tmdb_rows
-                if requested_type == "all" or item.get("media_type") == requested_type
-            ][:n]
+                for item in filtered_rows[:n]
+            ]
+            return jsonify({
+                "count": len(results),
+                "source": "tmdb_preview",
+                "recommendations": results,
+            })
         return jsonify({"count": len(results), "recommendations": results})
 
     @app.route("/api/tmdb/search", methods=["GET"])
