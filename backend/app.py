@@ -623,17 +623,39 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
         if requested_type == "same":
             requested_type = (seed.get("media_type") if seed else identity[1]) or "movie"
 
+        # --- Quality weight & language mode (matching old blueprint) ---
+        raw_quality = payload.get("quality_weight", 0.1)
+        if isinstance(raw_quality, bool):
+            return _error("'quality_weight' must be a number between 0 and 1.", 400)
+        try:
+            quality_weight = float(raw_quality)
+        except (TypeError, ValueError):
+            return _error("'quality_weight' must be a number between 0 and 1.", 400)
+        if not 0.0 <= quality_weight <= 1.0:
+            return _error("'quality_weight' must be a number between 0 and 1.", 400)
+
+        language_mode = str(payload.get("language_mode") or "balanced").strip().casefold()
+        if language_mode not in {"ignore", "balanced", "prefer", "strict"}:
+            return _error("'language_mode' must be one of: ignore, balanced, prefer, strict.", 400)
+
         selected_langs = [
             l.strip() for l in (payload.get("languages") or []) if l.strip()
         ]
-        if payload.get("language"):
+        if payload.get("language") and payload["language"].strip():
             selected_langs.append(payload["language"].strip())
+        # Deduplicate while preserving order
+        seen_langs = set()
+        selected_langs = [
+            l for l in selected_langs
+            if not (l.casefold() in seen_langs or seen_langs.add(l.casefold()))
+        ]
+
         diversify = bool(payload.get("diversify", False))
         language_balance = bool(payload.get("language_balance", False))
         seed_genres = set(_list_value(seed.get("genres"))) if seed else set()
 
-        # Fetch a slightly larger pool when re-ranking for diversity
-        fetch_limit = min(max(n * 3, 30), 50) if (diversify or language_balance) else n
+        # Fetch a larger pool when re-ranking for diversity / language balance
+        fetch_limit = min(max(n * 3, 30), 50) if (diversify or language_balance) else max(n, 20)
 
         recommendation_rows = (
             supabase.rpc(
@@ -643,12 +665,77 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                     "p_media_type": requested_type,
                     "p_languages": selected_langs or None,
                     "p_limit": fetch_limit,
+                    "p_quality_weight": quality_weight,
+                    "p_language_mode": language_mode,
                 },
             )
             .execute()
             .data
             or []
         ) if seed is not None else []
+
+        # Fallback across the full Supabase catalog when selected languages
+        # return fewer than `n` matches from the precomputed top-20 pool.
+        if seed is not None and selected_langs and len(recommendation_rows) < n:
+            existing_ids = {row["movie_id"] for row in recommendation_rows}
+            existing_ids.add(movie_id)
+            lang_filters = ",".join(
+                f"languages_available.ilike.%{lang}%,primary_language.ilike.%{lang}%"
+                for lang in selected_langs
+            )
+            fallback_query = (
+                supabase.table("movies")
+                .select(
+                    "movie_id,title,year,media_type,genres,languages_available,"
+                    "primary_language,directors,cast_top10,overview,keywords,"
+                    "rating,votes,number_of_seasons,poster_path,quality"
+                )
+                .neq("movie_id", movie_id)
+                .or_(lang_filters)
+            )
+            if requested_type != "all":
+                fallback_query = fallback_query.eq("media_type", requested_type)
+
+            extra_rows = (
+                fallback_query
+                .order("quality", desc=True)
+                .order("votes", desc=True)
+                .limit(60)
+                .execute()
+                .data
+                or []
+            )
+
+            lang_bonus = (
+                0.15 if language_mode == "balanced"
+                else (0.6 if language_mode == "prefer" else 0.0)
+            )
+            for row in extra_rows:
+                if row["movie_id"] in existing_ids:
+                    continue
+                rec_genres = set(_list_value(row.get("genres")))
+                overlap = (
+                    len(seed_genres & rec_genres) / max(len(seed_genres | rec_genres), 1)
+                    if seed_genres else 0.0
+                )
+                votes = float(row.get("votes") or 0.0)
+                quality = float(row.get("quality") or 0.0)
+                c_flags = sum(
+                    1 for col in ("cast_top10", "directors", "overview", "keywords", "poster_path")
+                    if str(row.get(col) or "").strip()
+                ) / 5.0
+                k_votes = votes / (votes + 300.0)
+                richness = 0.65 + 0.35 * (c_flags + (1.0 - c_flags) * k_votes)
+
+                row["base_score"] = overlap
+                row["final_score"] = ((overlap + lang_bonus) + quality_weight * quality) * richness
+                recommendation_rows.append(row)
+                existing_ids.add(row["movie_id"])
+
+            recommendation_rows.sort(
+                key=lambda r: float(r.get("final_score") or 0.0),
+                reverse=True,
+            )
 
         if recommendation_rows:
             candidates = []
@@ -685,11 +772,11 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                                 len(gset & p[3]) / max(len(gset | p[3]), 1)
                                 for p in picked
                             )
-                            penalty += 0.15 * max_ov
+                            penalty += 0.3 * max_ov
                         if language_balance and plang:
                             penalty += 0.08 * used_langs.get(plang, 0)
-                        if score - penalty > best_adj:
-                            best_adj = score - penalty
+                        if (0.7 * score if diversify else score) - penalty > best_adj:
+                            best_adj = (0.7 * score if diversify else score) - penalty
                             best_idx = idx
                     chosen = remaining.pop(best_idx)
                     picked.append(chosen)
