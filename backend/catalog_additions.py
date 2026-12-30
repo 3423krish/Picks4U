@@ -16,9 +16,11 @@ def add_movie_to_catalogue(tmdb_movie):
         return "exists", str(existing["movie_id"])
 
     record = row_from_tmdb(tmdb_movie)
-    for flag in ("query_ok", "eligible"):
-        if flag in record and isinstance(record[flag], bool):
-            record[flag] = 1 if record[flag] else 0
+    for key, value in list(record.items()):
+        if isinstance(value, bool):
+            record[key] = 1 if value else 0
+        elif isinstance(value, str) and value.strip().lower() in ("true", "false"):
+            record[key] = 1 if value.strip().lower() == "true" else 0
 
     response = supabase.table("movies").insert(record).execute()
     saved = response.data[0] if response.data else record
