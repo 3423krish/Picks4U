@@ -674,63 +674,75 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
             or []
         ) if seed is not None else []
 
-        # Fallback across the full Supabase catalog when selected languages
-        # return fewer than `n` matches from the precomputed top-20 pool.
-        if seed is not None and selected_langs and len(recommendation_rows) < n:
+        # Ensure every selected language has enough candidates when balancing
+        # languages (or when the precomputed top-20 pool returned fewer than n).
+        if seed is not None and selected_langs:
             existing_ids = {row["movie_id"] for row in recommendation_rows}
             existing_ids.add(movie_id)
-            lang_filters = ",".join(
-                f"languages_available.ilike.%{lang}%,primary_language.ilike.%{lang}%"
-                for lang in selected_langs
-            )
-            fallback_query = (
-                supabase.table("movies")
-                .select(
-                    "movie_id,title,year,media_type,genres,languages_available,"
-                    "primary_language,directors,cast_top10,overview,keywords,"
-                    "rating,votes,number_of_seasons,poster_path,quality"
-                )
-                .neq("movie_id", movie_id)
-                .or_(lang_filters)
-            )
-            if requested_type != "all":
-                fallback_query = fallback_query.eq("media_type", requested_type)
-
-            extra_rows = (
-                fallback_query
-                .order("quality", desc=True)
-                .order("votes", desc=True)
-                .limit(60)
-                .execute()
-                .data
-                or []
-            )
-
             lang_bonus = (
                 0.15 if language_mode == "balanced"
                 else (0.6 if language_mode == "prefer" else 0.0)
             )
-            for row in extra_rows:
-                if row["movie_id"] in existing_ids:
-                    continue
-                rec_genres = set(_list_value(row.get("genres")))
-                overlap = (
-                    len(seed_genres & rec_genres) / max(len(seed_genres | rec_genres), 1)
-                    if seed_genres else 0.0
-                )
-                votes = float(row.get("votes") or 0.0)
-                quality = float(row.get("quality") or 0.0)
-                c_flags = sum(
-                    1 for col in ("cast_top10", "directors", "overview", "keywords", "poster_path")
-                    if str(row.get(col) or "").strip()
-                ) / 5.0
-                k_votes = votes / (votes + 300.0)
-                richness = 0.65 + 0.35 * (c_flags + (1.0 - c_flags) * k_votes)
 
-                row["base_score"] = overlap
-                row["final_score"] = ((overlap + lang_bonus) + quality_weight * quality) * richness
-                recommendation_rows.append(row)
-                existing_ids.add(row["movie_id"])
+            langs_to_fetch = []
+            if language_balance and len(selected_langs) >= 2:
+                per_lang_needed = max(1, (n // len(selected_langs)) + 2)
+                for lang in selected_langs:
+                    have = sum(
+                        1 for r in recommendation_rows
+                        if lang.casefold() in str(r.get("primary_language") or "").casefold()
+                        or lang.casefold() in str(r.get("languages_available") or "").casefold()
+                    )
+                    if have < per_lang_needed:
+                        langs_to_fetch.append((lang, per_lang_needed * 4))
+            elif len(recommendation_rows) < n:
+                langs_to_fetch = [(lang, 30) for lang in selected_langs]
+
+            for lang, fetch_n in langs_to_fetch:
+                fallback_query = (
+                    supabase.table("movies")
+                    .select(
+                        "movie_id,title,year,media_type,genres,languages_available,"
+                        "primary_language,directors,cast_top10,overview,keywords,"
+                        "rating,votes,number_of_seasons,poster_path,quality"
+                    )
+                    .neq("movie_id", movie_id)
+                    .or_(f"primary_language.ilike.%{lang}%,languages_available.ilike.%{lang}%")
+                )
+                if requested_type != "all":
+                    fallback_query = fallback_query.eq("media_type", requested_type)
+
+                extra_rows = (
+                    fallback_query
+                    .order("quality", desc=True)
+                    .order("votes", desc=True)
+                    .limit(fetch_n)
+                    .execute()
+                    .data
+                    or []
+                )
+
+                for row in extra_rows:
+                    if row["movie_id"] in existing_ids:
+                        continue
+                    rec_genres = set(_list_value(row.get("genres")))
+                    overlap = (
+                        len(seed_genres & rec_genres) / max(len(seed_genres | rec_genres), 1)
+                        if seed_genres else 0.0
+                    )
+                    votes = float(row.get("votes") or 0.0)
+                    quality = float(row.get("quality") or 0.0)
+                    c_flags = sum(
+                        1 for col in ("cast_top10", "directors", "overview", "keywords", "poster_path")
+                        if str(row.get(col) or "").strip()
+                    ) / 5.0
+                    k_votes = votes / (votes + 300.0)
+                    richness = 0.65 + 0.35 * (c_flags + (1.0 - c_flags) * k_votes)
+
+                    row["base_score"] = overlap
+                    row["final_score"] = ((overlap + lang_bonus) + quality_weight * quality) * richness
+                    recommendation_rows.append(row)
+                    existing_ids.add(row["movie_id"])
 
             recommendation_rows.sort(
                 key=lambda r: float(r.get("final_score") or 0.0),
@@ -757,31 +769,64 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
                     plang.casefold(),
                 ))
 
-            # Lightweight MMR / language-balance re-ranking in Python
-            if diversify or language_balance:
+            # Round-robin interleaving for Mix languages evenly (2+ languages),
+            # or MMR diversity re-ranking when only diversify is enabled.
+            if language_balance and len(selected_langs) >= 2:
+                k = len(selected_langs)
+                quotas = [n // k + (1 if i < n % k else 0) for i in range(k)]
+                used_ids = set()
+                pools = []
+                for lang, quota in zip(selected_langs, quotas):
+                    lkey = lang.casefold()
+                    pool = [
+                        c for c in candidates
+                        if c[1]["movie_id"] not in used_ids
+                        and (
+                            lkey in str(c[1].get("primary_language") or "").casefold()
+                            or lkey in str(c[1].get("languages_available") or "").casefold()
+                        )
+                    ]
+                    chosen = pool[:quota]
+                    for c in chosen:
+                        used_ids.add(c[1]["movie_id"])
+                    pools.append(chosen)
+
                 picked = []
-                used_langs = {}
+                round_idx = 0
+                while len(picked) < n:
+                    added = False
+                    for pool in pools:
+                        if round_idx < len(pool) and len(picked) < n:
+                            picked.append(pool[round_idx])
+                            added = True
+                    if not added:
+                        break
+                    round_idx += 1
+
+                if len(picked) < n:
+                    for c in candidates:
+                        if c[1]["movie_id"] not in used_ids and len(picked) < n:
+                            picked.append(c)
+                            used_ids.add(c[1]["movie_id"])
+                ordered = [(r, s, w) for s, r, w, _, _ in picked]
+            elif diversify:
+                picked = []
                 remaining = list(candidates)
                 while remaining and len(picked) < n:
                     best_idx = 0
                     best_adj = -1.0
-                    for idx, (score, row, why, gset, plang) in enumerate(remaining):
+                    for idx, (score, row, why, gset, _plang) in enumerate(remaining):
                         penalty = 0.0
-                        if diversify and picked:
+                        if picked:
                             max_ov = max(
                                 len(gset & p[3]) / max(len(gset | p[3]), 1)
                                 for p in picked
                             )
                             penalty += 0.3 * max_ov
-                        if language_balance and plang:
-                            penalty += 0.08 * used_langs.get(plang, 0)
-                        if (0.7 * score if diversify else score) - penalty > best_adj:
-                            best_adj = (0.7 * score if diversify else score) - penalty
+                        if 0.7 * score - penalty > best_adj:
+                            best_adj = 0.7 * score - penalty
                             best_idx = idx
-                    chosen = remaining.pop(best_idx)
-                    picked.append(chosen)
-                    if chosen[4]:
-                        used_langs[chosen[4]] = used_langs.get(chosen[4], 0) + 1
+                    picked.append(remaining.pop(best_idx))
                 ordered = [(r, s, w) for s, r, w, _, _ in picked]
             else:
                 ordered = [(r, s, w) for s, r, w, _, _ in candidates[:n]]
