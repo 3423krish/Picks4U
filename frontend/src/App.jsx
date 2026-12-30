@@ -366,6 +366,24 @@ function App() {
       window.clearInterval(interval)
     }
   }, [processingSuggestionJobIds])
+  
+  useEffect(() => {
+    const finishedJobs = suggestionJobs.filter(
+      (job) => job.status === 'completed' || job.status === 'failed',
+    )
+    if (!finishedJobs.length) return undefined
+
+    const timers = finishedJobs.map((job) => {
+      const delay = job.status === 'failed' ? 7000 : 4500
+      return window.setTimeout(() => {
+        setSuggestionJobs((current) => current.filter((item) => item.job_id !== job.job_id))
+      }, delay)
+    })
+
+    return () => {
+      timers.forEach((timer) => window.clearTimeout(timer))
+    }
+  }, [suggestionJobs])
 
   useEffect(() => {
     if (!normalizedDebouncedQuery) return undefined

@@ -69,7 +69,8 @@ function RecommendationControls({ options, onChange, onSubmit, isLoading, submit
     : options.n
   const insufficientStrictResults = options.language_mode === 'strict'
     && selectedRecords.some((item) => item && item.recommendable < requiredPerLanguage)
-  const cannotSubmit = isLoading || insufficientStrictResults
+  const languagesLoading = languageState.status === 'loading'
+  const cannotSubmit = isLoading || insufficientStrictResults || languagesLoading
 
   return (
     <form className="recommendation-controls" onSubmit={(event) => { event.preventDefault(); onSubmit() }}>
@@ -202,7 +203,11 @@ function RecommendationControls({ options, onChange, onSubmit, isLoading, submit
         <span className="toggle-track" aria-hidden="true" />
       </label>
       <button className="button button--primary recommendation-submit" type="submit" disabled={cannotSubmit}>
-        {isLoading ? <><span className="button-loader" /> Finding matches…</> : <>{submitLabel} <span aria-hidden="true">↗</span></>}
+        {languagesLoading
+          ? <><span className="button-loader" /> Loading languages…</>
+          : isLoading
+            ? <><span className="button-loader" /> Finding matches…</>
+            : <>{submitLabel} <span aria-hidden="true">↗</span></>}
       </button>
     </form>
   )

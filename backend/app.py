@@ -29,6 +29,8 @@ from .tmdb_service import TMDBService, TMDBServiceError, normalize_tmdb_id, tmdb
 
 LOGGER = logging.getLogger(__name__)
 
+_LANGUAGES_CACHE = {"payload": None, "expires_at": 0.0}
+_LANGUAGES_CACHE_TTL = 6 * 3600  # 6 hours
 
 def _rate_limit_from_env(name, default):
     try:
@@ -403,6 +405,10 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
 
     @app.route("/api/languages", methods=["GET"])
     def languages():
+        now = time.time()
+        if _LANGUAGES_CACHE["payload"] is not None and now < _LANGUAGES_CACHE["expires_at"]:
+            return jsonify(_LANGUAGES_CACHE["payload"])
+
         counts = {}
         eligible_counts = {}
         offset = 0
@@ -437,7 +443,10 @@ def create_app(recommender=None, tmdb_service=None, suggestions_log=None, soundt
             if eligible_counts.get(name, 0) > 0
         ]
         results.sort(key=lambda item: (-item["movies"], item["name"].casefold()))
-        return jsonify({"count": len(results), "languages": results})
+        payload = {"count": len(results), "languages": results}
+        _LANGUAGES_CACHE["payload"] = payload
+        _LANGUAGES_CACHE["expires_at"] = now + _LANGUAGES_CACHE_TTL
+        return jsonify(payload)
 
     @app.route("/api/movies", methods=["GET"])
     @app.route("/api/movies/search", methods=["GET"])
